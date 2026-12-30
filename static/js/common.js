@@ -86,6 +86,12 @@ async function refreshMonitorPill() {
         if (hb.status === "docker_unavailable") {
             pill.className = "monitor-pill error";
             text.textContent = "Docker unreachable";
+        } else if (hb.status === "error") {
+            pill.className = "monitor-pill error";
+            text.textContent = "Monitor error";
+        } else if (hb.status === "started") {
+            pill.className = "monitor-pill";
+            text.textContent = "Polling containers...";
         } else if (age > 180) {
             pill.className = "monitor-pill error";
             text.textContent = `Stale (${age}s ago)`;

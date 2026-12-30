@@ -1,9 +1,10 @@
+import concurrent.futures
 import logging
 import re
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import docker
 from docker.errors import APIError, DockerException, NotFound
@@ -200,6 +201,66 @@ class DockerMonitor:
             return 0
 
         vol_sizes = self._refresh_volume_sizes(client, now_mono)
+
+        def _collect_container_data(container: Any) -> Dict[str, Any]:
+            cid = container.id
+            short_id = container.short_id
+            name = container.name.lstrip("/")
+            attrs = container.attrs or {}
+            state = attrs.get("State") or {}
+            status = (state.get("Status") or container.status or "unknown").lower()
+            started_at_str = state.get("StartedAt")
+            started_epoch = parse_docker_timestamp(started_at_str)
+            created_epoch = parse_docker_timestamp(attrs.get("Created"))
+            restart_count = int(attrs.get("RestartCount", 0) or 0)
+            image_name = (attrs.get("Config") or {}).get("Image") or attrs.get("Image", "unknown")
+
+            writable_bytes = 0
+            volume_bytes = 0
+            try:
+                sized_info = client.api.inspect_container(cid, size=True)
+                writable_bytes = int(sized_info.get("SizeRw", 0) or 0)
+                mounts = sized_info.get("Mounts") or []
+                for m in mounts:
+                    if m.get("Type") == "volume":
+                        vname = m.get("Name")
+                        if vname and vname in vol_sizes:
+                            volume_bytes += vol_sizes[vname]
+            except (NotFound, APIError, DockerException) as exc:
+                logger.debug("inspect_container(size=True) failed for %s: %s", short_id, exc)
+
+            stats = None
+            if status == "running":
+                try:
+                    stats = container.stats(stream=False)
+                except (NotFound, APIError, DockerException) as exc:
+                    logger.debug("stats() failed for %s: %s", short_id, exc)
+
+            return {
+                "cid": cid,
+                "short_id": short_id,
+                "name": name,
+                "image_name": image_name,
+                "status": status,
+                "started_at_str": started_at_str,
+                "started_epoch": started_epoch,
+                "created_epoch": created_epoch,
+                "restart_count": restart_count,
+                "writable_bytes": writable_bytes,
+                "volume_bytes": volume_bytes,
+                "storage_bytes": writable_bytes + volume_bytes,
+                "stats": stats,
+            }
+
+        collected: List[Dict[str, Any]] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(_collect_container_data, c) for c in containers]
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    collected.append(fut.result())
+                except Exception as exc:
+                    logger.warning("Failed collecting metrics for a container: %s", exc)
+
         seen_ids = set()
         polled_count = 0
 
@@ -225,21 +286,21 @@ class DockerMonitor:
             ).fetchall()
             last_metric_map = {r["container_id"]: dict(r) for r in last_metric_rows}
 
-            for container in containers:
-                cid = container.id
+            for item in collected:
+                cid = item["cid"]
                 seen_ids.add(cid)
-                short_id = container.short_id
-                name = container.name.lstrip("/")
-                attrs = container.attrs or {}
-                state = attrs.get("State") or {}
-                status = (state.get("Status") or container.status or "unknown").lower()
-                started_at_str = state.get("StartedAt")
-                started_epoch = parse_docker_timestamp(started_at_str)
-                created_epoch = parse_docker_timestamp(attrs.get("Created"))
-                restart_count = int(attrs.get("RestartCount", 0) or 0)
-
-                image_tags = getattr(container.image, "tags", None) or []
-                image_name = image_tags[0] if image_tags else (attrs.get("Config") or {}).get("Image", "unknown")
+                short_id = item["short_id"]
+                name = item["name"]
+                image_name = item["image_name"]
+                status = item["status"]
+                started_at_str = item["started_at_str"]
+                started_epoch = item["started_epoch"]
+                created_epoch = item["created_epoch"]
+                restart_count = item["restart_count"]
+                writable_bytes = item["writable_bytes"]
+                volume_bytes = item["volume_bytes"]
+                storage_bytes = item["storage_bytes"]
+                stats = item["stats"]
 
                 prev = existing_map.get(cid)
                 if prev is None:
@@ -312,23 +373,6 @@ class DockerMonitor:
                         (short_id, name, image_name, status, started_at_str, restart_count, now_ts, cid),
                     )
 
-                # Inspect container with size=True to get writable layer SizeRw (avoids double-counting shared images)
-                writable_bytes = 0
-                volume_bytes = 0
-                try:
-                    sized_info = client.api.inspect_container(cid, size=True)
-                    writable_bytes = int(sized_info.get("SizeRw", 0) or 0)
-                    mounts = sized_info.get("Mounts") or []
-                    for m in mounts:
-                        if m.get("Type") == "volume":
-                            vname = m.get("Name")
-                            if vname and vname in vol_sizes:
-                                volume_bytes += vol_sizes[vname]
-                except (NotFound, APIError) as exc:
-                    logger.debug("inspect_container(size=True) failed for %s: %s", short_id, exc)
-
-                storage_bytes = writable_bytes + volume_bytes
-
                 cpu_percent = None
                 cpu_total_ns = None
                 mem_bytes = None
@@ -342,8 +386,7 @@ class DockerMonitor:
                 if status == "running":
                     if started_epoch is not None and now_ts >= started_epoch:
                         uptime_seconds = now_ts - started_epoch
-                    try:
-                        stats = container.stats(stream=False)
+                    if stats is not None:
                         prev_m = last_metric_map.get(cid)
                         cpu_percent, cpu_total_ns = extract_cpu_metrics(
                             stats,
@@ -365,8 +408,6 @@ class DockerMonitor:
                                     """,
                                     (cid, now_ts),
                                 )
-                    except (NotFound, APIError, DockerException) as exc:
-                        logger.debug("stats() failed for %s: %s", short_id, exc)
 
                 conn.execute(
                     """
@@ -440,6 +481,17 @@ class DockerMonitor:
                 self.poll_once()
             except Exception as exc:
                 logger.exception("Unexpected error in monitor loop: %s", exc)
+                try:
+                    with get_connection(self.db_path) as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO monitor_heartbeats (timestamp, containers_polled, status, message)
+                            VALUES (?, 0, 'error', ?)
+                            """,
+                            (int(time.time()), str(exc)[:500]),
+                        )
+                except Exception:
+                    pass
 
             try:
                 settings = get_settings(self.db_path)
