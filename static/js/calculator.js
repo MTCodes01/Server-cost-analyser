@@ -1,4 +1,6 @@
 let activePreset = "24h";
+let allContainers = [];
+const selectedIds = new Set();
 
 function applyPreset(preset) {
     activePreset = preset;
@@ -12,40 +14,87 @@ function applyPreset(preset) {
     }
 }
 
-async function loadContainersDropdown() {
-    const res = await fetch("/api/containers");
-    const data = await res.json();
-    const select = document.getElementById("calc-container");
-    const list = data.containers || [];
+function updateSelectedCount() {
+    const el = document.getElementById("calc-selected-count");
+    if (el) el.textContent = `${selectedIds.size} selected`;
+}
 
-    if (list.length === 0) {
-        select.innerHTML = `<option value="">No containers discovered yet</option>`;
+function getFilteredContainers() {
+    const query = (document.getElementById("calc-filter").value || "").trim().toLowerCase();
+    if (!query) return allContainers;
+    return allContainers.filter(c =>
+        (c.name || "").toLowerCase().includes(query) ||
+        (c.short_id || "").toLowerCase().includes(query)
+    );
+}
+
+function renderContainerPicker() {
+    const listEl = document.getElementById("calc-container-list");
+    const filtered = getFilteredContainers();
+
+    if (allContainers.length === 0) {
+        listEl.innerHTML = `<div class="muted" style="padding:8px;">No containers discovered yet.</div>`;
+        updateSelectedCount();
         return;
     }
 
-    select.innerHTML = list.map(c =>
-        `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.status)}) — ${escapeHtml(c.short_id)}</option>`
-    ).join("");
+    if (filtered.length === 0) {
+        listEl.innerHTML = `<div class="muted" style="padding:8px;">No containers match your filter.</div>`;
+        updateSelectedCount();
+        return;
+    }
+
+    listEl.innerHTML = filtered.map(c => {
+        const checked = selectedIds.has(c.id) ? "checked" : "";
+        return `
+            <label class="picker-item" title="${escapeHtml(c.name)} (${escapeHtml(c.short_id)})">
+                <input type="checkbox" value="${escapeHtml(c.id)}" ${checked}>
+                <span class="picker-item-name">${escapeHtml(c.name)}</span>
+                ${statusBadge(c.status)}
+            </label>
+        `;
+    }).join("");
+
+    listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+        cb.addEventListener("change", () => {
+            if (cb.checked) selectedIds.add(cb.value);
+            else selectedIds.delete(cb.value);
+            updateSelectedCount();
+        });
+    });
+    updateSelectedCount();
+}
+
+async function loadContainersPicker() {
+    const res = await fetch("/api/containers");
+    const data = await res.json();
+    allContainers = data.containers || [];
 
     const params = new URLSearchParams(window.location.search);
     const preselected = params.get("container_id");
-    if (preselected) {
-        select.value = preselected;
+    if (preselected && allContainers.some(c => c.id === preselected)) {
+        selectedIds.add(preselected);
+    } else if (allContainers.length > 0) {
+        selectedIds.add(allContainers[0].id);
     }
+
+    renderContainerPicker();
 }
 
 async function runCalculation() {
-    const containerId = document.getElementById("calc-container").value;
+    const ids = Array.from(selectedIds);
     const startTs = fromDatetimeLocalValue(document.getElementById("calc-start").value);
     const endTs = fromDatetimeLocalValue(document.getElementById("calc-end").value);
     const notice = document.getElementById("calc-notice");
     const panel = document.getElementById("calc-results-panel");
+    const groupPanel = document.getElementById("calc-group-breakdown-panel");
 
-    if (!containerId) {
+    if (ids.length === 0) {
         notice.className = "notice warn";
-        notice.textContent = "Please select a Docker container.";
+        notice.textContent = "Please select at least one Docker container.";
         notice.classList.remove("hidden");
         panel.classList.add("hidden");
+        groupPanel.classList.add("hidden");
         return;
     }
 
@@ -54,10 +103,13 @@ async function runCalculation() {
         notice.textContent = "End date & time must be after Start date & time.";
         notice.classList.remove("hidden");
         panel.classList.add("hidden");
+        groupPanel.classList.add("hidden");
         return;
     }
 
-    const res = await fetch(`/api/calculate?container_id=${encodeURIComponent(containerId)}&start=${startTs}&end=${endTs}`);
+    const res = await fetch(
+        `/api/calculate?container_ids=${encodeURIComponent(ids.join(","))}&start=${startTs}&end=${endTs}`
+    );
     const data = await res.json();
 
     if (!res.ok) {
@@ -65,15 +117,16 @@ async function runCalculation() {
         notice.textContent = data.error || "Failed to calculate cost.";
         notice.classList.remove("hidden");
         panel.classList.add("hidden");
+        groupPanel.classList.add("hidden");
         return;
     }
 
     const r = data.result;
-    const c = data.container;
+    const containers = data.containers || [data.container];
 
     if (r.sample_count === 0) {
         notice.className = "notice warn";
-        notice.textContent = "No monitoring samples recorded for this container in the selected range. Missing metrics are not assumed to be zero.";
+        notice.textContent = "No monitoring samples recorded for the selected container(s) in this range. Missing metrics are not assumed to be zero.";
         notice.classList.remove("hidden");
     } else if (r.gap_count > 0 || r.data_coverage_percent < 95) {
         notice.className = "notice warn";
@@ -83,7 +136,11 @@ async function runCalculation() {
         notice.classList.add("hidden");
     }
 
-    document.getElementById("calc-result-title").textContent = `${c.name} (${c.status})`;
+    if (containers.length === 1) {
+        document.getElementById("calc-result-title").textContent = `${containers[0].name} (${containers[0].status})`;
+    } else {
+        document.getElementById("calc-result-title").textContent = `Group of ${containers.length} Containers`;
+    }
     document.getElementById("calc-result-meta").textContent =
         `Coverage: ${formatNum(r.data_coverage_percent, 1)}% · Samples: ${r.sample_count} · Restarts in range: ${r.restart_events_in_range ?? 0} · Resource share: ${formatNum(r.resource_share_percent, 2)}%`;
 
@@ -122,11 +179,46 @@ async function runCalculation() {
     `;
 
     panel.classList.remove("hidden");
+
+    const members = r.per_container || [];
+    if (members.length > 1) {
+        const gbody = document.getElementById("calc-group-breakdown-tbody");
+        gbody.innerHTML = members.map(m => `
+            <tr class="clickable-row" onclick="window.location='/container/${encodeURIComponent(m.container_id)}'">
+                <td>
+                    <strong>${escapeHtml(m.name)}</strong>
+                    <div class="muted mono" style="font-size:11px;">${escapeHtml(m.short_id)}</div>
+                </td>
+                <td>${statusBadge(m.status)}</td>
+                <td>${formatNum(m.runtime_hours, 2)}h</td>
+                <td>${formatNum(m.avg_cpu_percent, 1)}%</td>
+                <td>${formatNum(m.avg_ram_gb, 3)} GB</td>
+                <td>${formatINR(m.direct_expense)}</td>
+                <td>${formatINR(m.estimated_allocated_expense)}</td>
+                <td><strong>${formatINR(m.total_expense)}</strong></td>
+            </tr>
+        `).join("");
+        groupPanel.classList.remove("hidden");
+    } else {
+        groupPanel.classList.add("hidden");
+    }
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
     applyPreset("24h");
-    await loadContainersDropdown();
+    await loadContainersPicker();
+
+    document.getElementById("calc-filter").addEventListener("input", renderContainerPicker);
+
+    document.getElementById("calc-select-visible").addEventListener("click", () => {
+        getFilteredContainers().forEach(c => selectedIds.add(c.id));
+        renderContainerPicker();
+    });
+
+    document.getElementById("calc-clear-selection").addEventListener("click", () => {
+        selectedIds.clear();
+        renderContainerPicker();
+    });
 
     document.querySelectorAll("#quick-filters button").forEach(btn => {
         btn.addEventListener("click", () => {
@@ -143,7 +235,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     document.getElementById("calc-submit").addEventListener("click", runCalculation);
 
-    if (document.getElementById("calc-container").value) {
+    if (selectedIds.size > 0) {
         runCalculation();
     }
 });

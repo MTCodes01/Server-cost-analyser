@@ -246,6 +246,16 @@ class CostTrackerTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn("total_expense", resp.get_json()["result"])
 
+        # Group calculation across multiple containers via container_ids
+        self._insert_container("f2" * 32, "api-worker")
+        self._insert_metric("f2" * 32, 1_700_000_000, cpu_total_ns=0, memory_bytes=int(BYTES_PER_GB))
+        self._insert_metric("f2" * 32, 1_700_000_060, cpu_total_ns=60 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+        resp_grp = client.get(f"/api/calculate?container_ids={'f1' * 32},{'f2' * 32}&start=1700000000&end=1700000060")
+        self.assertEqual(resp_grp.status_code, 200)
+        grp_data = resp_grp.get_json()["result"]
+        self.assertEqual(grp_data["container_count"], 2)
+        self.assertEqual(len(grp_data["per_container"]), 2)
+
         resp = client.post("/api/settings", json={"electricity_cost_per_kwh": 9.5})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["settings"]["electricity_cost_per_kwh"], 9.5)

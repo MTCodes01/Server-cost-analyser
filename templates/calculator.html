@@ -5,7 +5,7 @@
 <div class="page-header">
     <div>
         <h1 class="page-title">Date Range Cost Calculator</h1>
-        <p class="page-subtitle">Calculate the exact hosting expense for any container between two dates</p>
+        <p class="page-subtitle">Calculate the hosting expense for a single container or a group of project containers between two dates</p>
     </div>
 </div>
 
@@ -19,11 +19,19 @@
         <button class="btn btn-secondary" data-preset="custom">Custom date range</button>
     </div>
 
-    <div class="controls-row">
-        <div class="form-group" style="flex: 1; min-width: 240px;">
-            <label for="calc-container">Docker Container</label>
-            <select id="calc-container"></select>
+    <div class="container-picker">
+        <div class="container-picker-bar">
+            <input type="text" id="calc-filter" placeholder="Filter containers by name (e.g. ceal-calender)..." autocomplete="off">
+            <button type="button" class="btn btn-secondary" id="calc-select-visible">Select Visible</button>
+            <button type="button" class="btn btn-secondary" id="calc-clear-selection">Clear</button>
+            <span class="muted" id="calc-selected-count" style="font-size:12px;">0 selected</span>
         </div>
+        <div class="container-picker-list" id="calc-container-list">
+            <div class="muted" style="padding:8px;">Loading containers...</div>
+        </div>
+    </div>
+
+    <div class="controls-row" style="margin-bottom:0;">
         <div class="form-group">
             <label for="calc-start">Start Date &amp; Time</label>
             <input type="datetime-local" id="calc-start">
@@ -61,6 +69,30 @@
                 </tr>
             </thead>
             <tbody id="calc-results-tbody"></tbody>
+        </table>
+    </div>
+</div>
+
+<div class="panel hidden" id="calc-group-breakdown-panel">
+    <div class="panel-header">
+        <h2 class="panel-title">Per-Container Breakdown</h2>
+        <span class="muted" style="font-size:12px;">Individual contribution of each container in the selected group</span>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Container</th>
+                    <th>Status</th>
+                    <th>Runtime</th>
+                    <th>Avg CPU</th>
+                    <th>Avg RAM</th>
+                    <th>Direct Cost</th>
+                    <th>Allocated</th>
+                    <th>Total</th>
+                </tr>
+            </thead>
+            <tbody id="calc-group-breakdown-tbody"></tbody>
         </table>
     </div>
 </div>

@@ -12,6 +12,7 @@ from cost_calculator import (
     calculate_all_containers_cost,
     calculate_container_cost,
     calculate_cost_timeseries,
+    calculate_group_containers_cost,
 )
 from database import (
     get_all_containers,
@@ -162,15 +163,26 @@ def create_app(db_path: str = DB_PATH, start_monitor: bool = True) -> Flask:
 
     @app.route("/api/calculate")
     def api_calculate():
-        container_id = request.args.get("container_id", "").strip()
+        raw_ids = request.args.get("container_ids", "").strip()
+        single_id = request.args.get("container_id", "").strip()
         start_raw = request.args.get("start")
         end_raw = request.args.get("end")
 
-        if not container_id:
-            return jsonify({"error": "container_id is required"}), 400
-        container = get_container(container_id, db_path=db_path)
-        if not container:
-            return jsonify({"error": "Container not found"}), 404
+        requested_ids = [s.strip() for s in raw_ids.split(",") if s.strip()] if raw_ids else []
+        if single_id and single_id not in requested_ids:
+            requested_ids.append(single_id)
+
+        if not requested_ids:
+            return jsonify({"error": "At least one container_id is required"}), 400
+
+        resolved_containers = []
+        for cid in requested_ids:
+            c = get_container(cid, db_path=db_path)
+            if c:
+                resolved_containers.append(c)
+
+        if not resolved_containers:
+            return jsonify({"error": "No matching containers found"}), 404
 
         now_ts = int(time.time())
         try:
@@ -182,11 +194,16 @@ def create_app(db_path: str = DB_PATH, start_monitor: bool = True) -> Flask:
         if end_ts <= start_ts:
             return jsonify({"error": "End date must be after start date"}), 400
 
-        result = calculate_container_cost(container["id"], start_ts, end_ts, db_path=db_path)
+        resolved_ids = [c["id"] for c in resolved_containers]
+        result = calculate_group_containers_cost(resolved_ids, start_ts, end_ts, db_path=db_path)
         if result is None:
             return jsonify({"error": "Unable to calculate cost"}), 404
 
-        return jsonify({"container": container, "result": result})
+        return jsonify({
+            "container": resolved_containers[0],
+            "containers": resolved_containers,
+            "result": result,
+        })
 
     @app.route("/api/container/<container_id>/details")
     def api_container_details(container_id: str):

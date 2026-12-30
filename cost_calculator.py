@@ -341,6 +341,84 @@ def calculate_container_cost(
     return c_res
 
 
+def calculate_group_containers_cost(
+    container_ids: List[str],
+    start_ts: int,
+    end_ts: int,
+    db_path: str = DB_PATH,
+) -> Optional[Dict[str, Any]]:
+    """
+    Calculate aggregated cost & usage breakdown for a group of containers
+    in [start_ts, end_ts] without double-counting shared server expenses.
+    """
+    unique_ids = list(dict.fromkeys(cid for cid in container_ids if cid))
+    if not unique_ids:
+        return None
+
+    all_res = calculate_all_containers_cost(start_ts, end_ts, db_path=db_path)
+    members: List[Dict[str, Any]] = []
+    for cid in unique_ids:
+        c_res = all_res["containers"].get(cid)
+        if c_res is not None:
+            events = get_container_events(cid, start_ts=start_ts, end_ts=end_ts, db_path=db_path)
+            c_res["restart_events_in_range"] = sum(1 for e in events if e["event_type"] == "restarted")
+            members.append(c_res)
+
+    if not members:
+        return None
+    if len(members) == 1:
+        single = dict(members[0])
+        single["start_ts"] = start_ts
+        single["end_ts"] = end_ts
+        single["per_container"] = members
+        return single
+
+    total_cpu_ch = sum(m["cpu_core_hours"] for m in members)
+    total_runtime_h = sum(m["runtime_hours"] for m in members)
+    total_ram_gbh = sum(m["ram_gb_hours"] for m in members)
+    max_runtime_h = max((m["runtime_hours"] for m in members), default=0.0)
+    avg_cpu_pct = (total_cpu_ch / total_runtime_h * 100.0) if total_runtime_h > 0 else 0.0
+    avg_ram_gb = (total_ram_gbh / max_runtime_h) if max_runtime_h > 0 else 0.0
+
+    cpu_expense = sum(m["cpu_expense"] for m in members)
+    ram_expense = sum(m["ram_expense"] for m in members)
+    network_expense = sum(m["network_expense"] for m in members)
+    storage_expense = sum(m["storage_expense"] for m in members)
+    electricity_allocation = sum(m["electricity_allocation"] for m in members)
+    infrastructure_overhead = sum(m["infrastructure_overhead"] for m in members)
+    total_expense = sum(m["total_expense"] for m in members)
+
+    return {
+        "container_count": len(members),
+        "runtime_hours": round(total_runtime_h, 3),
+        "monitored_hours": round(max((m["monitored_hours"] for m in members), default=0.0), 3),
+        "gap_hours": round(max((m["gap_hours"] for m in members), default=0.0), 3),
+        "gap_count": sum(m["gap_count"] for m in members),
+        "data_coverage_percent": round(sum(m["data_coverage_percent"] for m in members) / len(members), 1),
+        "avg_cpu_percent": round(avg_cpu_pct, 2),
+        "peak_cpu_percent": round(max((m["peak_cpu_percent"] for m in members), default=0.0), 2),
+        "cpu_core_hours": round(total_cpu_ch, 4),
+        "avg_ram_gb": round(avg_ram_gb, 4),
+        "ram_gb_hours": round(total_ram_gbh, 4),
+        "net_rx_gb": round(sum(m["net_rx_gb"] for m in members), 4),
+        "net_tx_gb": round(sum(m["net_tx_gb"] for m in members), 4),
+        "storage_gb": round(sum(m["storage_gb"] for m in members), 4),
+        "cpu_expense": round(cpu_expense, 2),
+        "ram_expense": round(ram_expense, 2),
+        "network_expense": round(network_expense, 2),
+        "storage_expense": round(storage_expense, 2),
+        "electricity_allocation": round(electricity_allocation, 2),
+        "infrastructure_overhead": round(infrastructure_overhead, 2),
+        "total_expense": round(total_expense, 2),
+        "resource_share_percent": round(sum(m["resource_share_percent"] for m in members), 2),
+        "restart_events_in_range": sum(m["restart_events_in_range"] for m in members),
+        "sample_count": sum(m["sample_count"] for m in members),
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "per_container": members,
+    }
+
+
 def calculate_cost_timeseries(
     container_id: str,
     start_ts: int,
