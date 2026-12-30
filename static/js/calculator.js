@@ -138,11 +138,13 @@ async function runCalculation() {
 
     if (containers.length === 1) {
         document.getElementById("calc-result-title").textContent = `${containers[0].name} (${containers[0].status})`;
+        document.getElementById("calc-result-meta").textContent =
+            `Coverage: ${formatNum(r.data_coverage_percent, 1)}% (${r.monitored_hours}h monitored) · Samples/container: ${r.sample_count} · Restarts: ${r.restart_events_in_range ?? 0} · Resource share: ${formatNum(r.resource_share_percent, 2)}%`;
     } else {
         document.getElementById("calc-result-title").textContent = `Group of ${containers.length} Containers`;
+        document.getElementById("calc-result-meta").textContent =
+            `Coverage: ${formatNum(r.data_coverage_percent, 1)}% (${r.monitored_hours}h of ${r.requested_hours}h) · Container-hrs: ${formatNum(r.container_runtime_hours, 2)}h · Samples/container: ${r.sample_count} · Resource share: ${formatNum(r.resource_share_percent, 2)}%`;
     }
-    document.getElementById("calc-result-meta").textContent =
-        `Coverage: ${formatNum(r.data_coverage_percent, 1)}% · Samples: ${r.sample_count} · Restarts in range: ${r.restart_events_in_range ?? 0} · Resource share: ${formatNum(r.resource_share_percent, 2)}%`;
 
     const measuredTag = `<span class="tag-measured">Measured</span>`;
     const estTag = `<span class="tag-estimated">Estimated</span>`;

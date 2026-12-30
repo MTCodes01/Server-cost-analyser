@@ -305,6 +305,12 @@ def calculate_all_containers_cost(
             "infrastructure_overhead": round(infrastructure_overhead, 2),
             "estimated_allocated_expense": round(electricity_allocation + infrastructure_overhead, 2),
             "total_expense": round(total_expense, 2),
+            "cpu_expense_raw": cpu_expense,
+            "ram_expense_raw": ram_expense,
+            "network_expense_raw": network_expense,
+            "storage_expense_raw": storage_expense,
+            "electricity_allocation_raw": electricity_allocation,
+            "infrastructure_overhead_raw": infrastructure_overhead,
             "total_expense_raw": total_expense,
             "resource_share_percent": round(share * 100.0, 2),
             "counter_resets": u["counter_resets"],
@@ -374,23 +380,29 @@ def calculate_group_containers_cost(
         return single
 
     total_cpu_ch = sum(m["cpu_core_hours"] for m in members)
-    total_runtime_h = sum(m["runtime_hours"] for m in members)
+    total_container_runtime_h = sum(m["runtime_hours"] for m in members)
     total_ram_gbh = sum(m["ram_gb_hours"] for m in members)
-    max_runtime_h = max((m["runtime_hours"] for m in members), default=0.0)
-    avg_cpu_pct = (total_cpu_ch / total_runtime_h * 100.0) if total_runtime_h > 0 else 0.0
-    avg_ram_gb = (total_ram_gbh / max_runtime_h) if max_runtime_h > 0 else 0.0
 
-    cpu_expense = sum(m["cpu_expense"] for m in members)
-    ram_expense = sum(m["ram_expense"] for m in members)
-    network_expense = sum(m["network_expense"] for m in members)
-    storage_expense = sum(m["storage_expense"] for m in members)
-    electricity_allocation = sum(m["electricity_allocation"] for m in members)
-    infrastructure_overhead = sum(m["infrastructure_overhead"] for m in members)
-    total_expense = sum(m["total_expense"] for m in members)
+    # Use wall-clock active runtime (max across concurrent group members, bounded by monitored_hours)
+    # so that avg_ram_gb * runtime_hours == ram_gb_hours and (avg_cpu_percent / 100) * runtime_hours == cpu_core_hours.
+    wall_runtime_h = max((m["runtime_hours"] for m in members), default=0.0)
+    avg_cpu_pct = (total_cpu_ch / wall_runtime_h * 100.0) if wall_runtime_h > 0 else 0.0
+    avg_ram_gb = (total_ram_gbh / wall_runtime_h) if wall_runtime_h > 0 else 0.0
+
+    # Sum unrounded per-container costs to avoid rounding drift across group members
+    cpu_expense = sum(m.get("cpu_expense_raw", m["cpu_expense"]) for m in members)
+    ram_expense = sum(m.get("ram_expense_raw", m["ram_expense"]) for m in members)
+    network_expense = sum(m.get("network_expense_raw", m["network_expense"]) for m in members)
+    storage_expense = sum(m.get("storage_expense_raw", m["storage_expense"]) for m in members)
+    electricity_allocation = sum(m.get("electricity_allocation_raw", m["electricity_allocation"]) for m in members)
+    infrastructure_overhead = sum(m.get("infrastructure_overhead_raw", m["infrastructure_overhead"]) for m in members)
+    total_expense = sum(m.get("total_expense_raw", m["total_expense"]) for m in members)
 
     return {
         "container_count": len(members),
-        "runtime_hours": round(total_runtime_h, 3),
+        "runtime_hours": round(wall_runtime_h, 3),
+        "container_runtime_hours": round(total_container_runtime_h, 3),
+        "requested_hours": round(max(0.0, (end_ts - start_ts) / SECONDS_PER_HOUR), 2),
         "monitored_hours": round(max((m["monitored_hours"] for m in members), default=0.0), 3),
         "gap_hours": round(max((m["gap_hours"] for m in members), default=0.0), 3),
         "gap_count": sum(m["gap_count"] for m in members),
@@ -412,7 +424,7 @@ def calculate_group_containers_cost(
         "total_expense": round(total_expense, 2),
         "resource_share_percent": round(sum(m["resource_share_percent"] for m in members), 2),
         "restart_events_in_range": sum(m["restart_events_in_range"] for m in members),
-        "sample_count": sum(m["sample_count"] for m in members),
+        "sample_count": max((m["sample_count"] for m in members), default=0),
         "start_ts": start_ts,
         "end_ts": end_ts,
         "per_container": members,

@@ -4,7 +4,12 @@ import unittest
 from unittest.mock import MagicMock
 
 from app import create_app
-from cost_calculator import BYTES_PER_GB, calculate_all_containers_cost, calculate_container_cost
+from cost_calculator import (
+    BYTES_PER_GB,
+    calculate_all_containers_cost,
+    calculate_container_cost,
+    calculate_group_containers_cost,
+)
 from database import get_all_containers, get_connection, init_db, update_settings
 from monitor import DockerMonitor, extract_blkio_metrics, extract_cpu_metrics, extract_memory_metrics, extract_network_metrics
 
@@ -305,6 +310,87 @@ class CostTrackerTests(unittest.TestCase):
         self.assertEqual(len(containers), 1)
         self.assertEqual(containers[0]["name"], "my-app")
         self.assertEqual(containers[0]["restart_count"], 1)
+
+    def test_group_ram_cpu_runtime_consistency(self):
+        self._insert_container("g1" * 32, "svc-a")
+        self._insert_container("g2" * 32, "svc-b")
+        base_ts = 1_700_000_000
+        # Both run concurrently for 1 hour (3600s)
+        for i in range(61):
+            ts = base_ts + i * 60
+            frac = i / 60.0
+            # svc-a: 0.30 GB RAM, 0.05 core-hours; svc-b: 0.20 GB RAM, 0.15 core-hours
+            self._insert_metric(
+                "g1" * 32, ts,
+                cpu_percent=5.0,
+                cpu_total_ns=int(frac * 0.05 * 3600 * 1_000_000_000),
+                memory_bytes=int(0.30 * BYTES_PER_GB),
+            )
+            self._insert_metric(
+                "g2" * 32, ts,
+                cpu_percent=15.0,
+                cpu_total_ns=int(frac * 0.15 * 3600 * 1_000_000_000),
+                memory_bytes=int(0.20 * BYTES_PER_GB),
+            )
+
+        grp = calculate_group_containers_cost(["g1" * 32, "g2" * 32], base_ts, base_ts + 3600, db_path=self.db_path)
+        self.assertAlmostEqual(grp["runtime_hours"], 1.0, places=3)
+        self.assertAlmostEqual(grp["container_runtime_hours"], 2.0, places=3)
+        self.assertAlmostEqual(grp["avg_ram_gb"], 0.50, places=3)
+        self.assertAlmostEqual(grp["ram_gb_hours"], 0.50, places=3)
+        # Identity: avg_ram_gb * runtime_hours == ram_gb_hours
+        self.assertAlmostEqual(grp["avg_ram_gb"] * grp["runtime_hours"], grp["ram_gb_hours"], places=3)
+        # Identity: (avg_cpu_percent / 100) * runtime_hours == cpu_core_hours
+        self.assertAlmostEqual((grp["avg_cpu_percent"] / 100.0) * grp["runtime_hours"], grp["cpu_core_hours"], places=3)
+
+    def test_group_raw_summation_no_rounding_drift_and_no_double_counting(self):
+        update_settings(
+            {
+                "electricity_cost_per_kwh": 8.0,
+                "server_power_watts": 65.0,
+                "monthly_internet_expense": 720.0,
+                "monthly_hardware_depreciation": 720.0,
+                "cpu_cost_per_core_hour": 0.0,
+                "ram_cost_per_gb_hour": 0.0,
+                "storage_cost_per_gb_month": 0.0,
+                "network_cost_per_gb": 0.0,
+                "additional_overhead_percent": 0.0,
+                "poll_interval_seconds": 30.0,
+            },
+            self.db_path,
+        )
+        base_ts = 1_700_000_000
+        # 10 containers running for 30s -> total server electricity = 0.065 * (30/3600) * 8 = 0.004333 -> 0.000433 each (rounds to 0.00 individually!)
+        # Use 120s -> 0.065 * (120/3600) * 8 = 0.01733 -> 0.001733 each (rounds to 0.00 individually, sums to 0.02!)
+        cids = []
+        for idx in range(10):
+            cid = f"r{idx}" * 32
+            cids.append(cid)
+            self._insert_container(cid, f"svc-{idx}")
+            self._insert_metric(cid, base_ts, cpu_total_ns=0, memory_bytes=int(BYTES_PER_GB))
+            self._insert_metric(cid, base_ts + 30, cpu_total_ns=30 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+            self._insert_metric(cid, base_ts + 60, cpu_total_ns=60 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+            self._insert_metric(cid, base_ts + 90, cpu_total_ns=90 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+            self._insert_metric(cid, base_ts + 120, cpu_total_ns=120 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+
+        grp = calculate_group_containers_cost(cids, base_ts, base_ts + 120, db_path=self.db_path)
+        expected_elec = round(0.065 * (120.0 / 3600.0) * 8.0, 2)  # 0.02
+        expected_infra = round((720.0 + 720.0) * (120.0 / 3600.0 / 720.0), 2)  # 0.07
+        self.assertEqual(grp["electricity_allocation"], expected_elec)
+        self.assertEqual(grp["infrastructure_overhead"], expected_infra)
+        self.assertAlmostEqual(grp["resource_share_percent"], 100.0, places=1)
+
+    def test_overlapping_duplicate_timestamps_ignored(self):
+        self._insert_container("o1" * 32, "dup-ts")
+        base_ts = 1_700_000_000
+        self._insert_metric("o1" * 32, base_ts, cpu_total_ns=0, memory_bytes=int(BYTES_PER_GB))
+        # Duplicate timestamp
+        self._insert_metric("o1" * 32, base_ts, cpu_total_ns=100, memory_bytes=int(BYTES_PER_GB))
+        self._insert_metric("o1" * 32, base_ts + 30, cpu_total_ns=30 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+
+        res = calculate_container_cost("o1" * 32, base_ts, base_ts + 30, db_path=self.db_path)
+        self.assertAlmostEqual(res["runtime_hours"], 30.0 / 3600.0, places=3)
+        self.assertAlmostEqual(res["cpu_core_hours"], 30.0 / 3600.0, places=4)
 
 
 if __name__ == "__main__":
