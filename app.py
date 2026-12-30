@@ -8,7 +8,7 @@ from flask import Flask, jsonify, render_template, request
 
 from config import DB_PATH, DEFAULT_SETTINGS, HOST, PORT, SETTING_LABELS
 from cost_calculator import (
-    HOURS_PER_MONTH,
+    SECONDS_PER_MONTH,
     calculate_all_containers_cost,
     calculate_container_cost,
     calculate_cost_timeseries,
@@ -117,9 +117,9 @@ def create_app(db_path: str = DB_PATH, start_monitor: bool = True) -> Flask:
             rc = recent_costs["containers"].get(cid) or {}
             mtd = mtd_costs["containers"].get(cid) or {}
 
-            monitored_h = float(rc.get("monitored_hours", 0.0))
-            if monitored_h > 0 and c["status"] != "deleted":
-                est_monthly = round((float(rc.get("total_expense", 0.0)) / monitored_h) * HOURS_PER_MONTH, 2)
+            monitored_s = int(rc.get("monitored_seconds", 0))
+            if monitored_s > 0 and c["status"] != "deleted":
+                est_monthly = round((float(rc.get("total_expense_raw", 0.0)) / monitored_s) * SECONDS_PER_MONTH, 2)
             else:
                 est_monthly = 0.0
 
