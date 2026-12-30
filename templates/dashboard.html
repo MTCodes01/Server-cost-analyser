@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Docker Cost Tracker{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">Server &amp; Container Overview</h1>
+        <p class="page-subtitle">Real-time Docker resource usage and estimated hosting costs</p>
+    </div>
+    <a href="/calculator" class="btn">Open Date Range Calculator</a>
+</div>
+
+<div class="cards-grid">
+    <div class="card">
+        <div class="card-label">Total Containers</div>
+        <div class="card-value" id="stat-total">-</div>
+        <div class="card-sub">Includes stopped &amp; archived</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Running Containers</div>
+        <div class="card-value" id="stat-running">-</div>
+        <div class="card-sub">Currently active</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Total Server Expense (MTD)</div>
+        <div class="card-value" id="stat-mtd">-</div>
+        <div class="card-sub">Month-to-date measured + allocated</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Estimated Monthly Expense</div>
+        <div class="card-value" id="stat-est-monthly">-</div>
+        <div class="card-sub">Projected from last 24h run rate</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Most Expensive Container</div>
+        <div class="card-value" id="stat-most-cost">-</div>
+        <div class="card-sub" id="stat-most-name">-</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Least Expensive Container</div>
+        <div class="card-value" id="stat-least-cost">-</div>
+        <div class="card-sub" id="stat-least-name">-</div>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header">
+        <h2 class="panel-title">All Containers</h2>
+        <span class="muted">Click any container to view historical graphs &amp; lifetime cost</span>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Container</th>
+                    <th>Status</th>
+                    <th>CPU</th>
+                    <th>RAM</th>
+                    <th>Monthly Cost (Est.)</th>
+                </tr>
+            </thead>
+            <tbody id="containers-tbody">
+                <tr><td colspan="5" class="muted">Loading containers...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+{% endblock %}

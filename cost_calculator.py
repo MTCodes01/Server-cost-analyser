@@ -1,0 +1,388 @@
+from typing import Any, Dict, List, Optional
+
+from config import DB_PATH, GAP_MULTIPLIER
+from database import (
+    get_all_containers,
+    get_all_metrics_in_range,
+    get_container_events,
+    get_container_metrics,
+    get_settings,
+)
+
+BYTES_PER_GB = 1024.0 ** 3
+SECONDS_PER_HOUR = 3600.0
+HOURS_PER_MONTH = 720.0  # 30 days * 24 hours
+SECONDS_PER_MONTH = HOURS_PER_MONTH * SECONDS_PER_HOUR
+
+
+def _integrate_container_samples(
+    samples: List[Dict[str, Any]],
+    max_gap_seconds: int,
+) -> Dict[str, Any]:
+    """
+    Integrate a chronological list of metric samples for one container.
+    Handles counter resets, container restarts, and monitoring gaps without assuming
+    missing metrics are zero.
+    """
+    if not samples:
+        return {
+            "sample_count": 0,
+            "monitored_seconds": 0,
+            "gap_seconds": 0,
+            "gap_count": 0,
+            "runtime_seconds": 0,
+            "cpu_core_hours": 0.0,
+            "avg_cpu_percent": 0.0,
+            "peak_cpu_percent": 0.0,
+            "ram_gb_hours": 0.0,
+            "avg_ram_gb": 0.0,
+            "net_rx_gb": 0.0,
+            "net_tx_gb": 0.0,
+            "blk_read_gb": 0.0,
+            "blk_write_gb": 0.0,
+            "storage_gb_months": 0.0,
+            "avg_storage_gb": 0.0,
+            "counter_resets": 0,
+        }
+
+    monitored_seconds = 0
+    gap_seconds = 0
+    gap_count = 0
+    runtime_seconds = 0
+    cpu_ns_total = 0
+    ram_byte_seconds = 0.0
+    storage_byte_seconds = 0.0
+    storage_seconds = 0
+    net_rx_total = 0
+    net_tx_total = 0
+    blk_read_total = 0
+    blk_write_total = 0
+    counter_resets = 0
+
+    peak_cpu_percent = 0.0
+    for s in samples:
+        if s.get("status") == "running" and s.get("cpu_percent") is not None:
+            peak_cpu_percent = max(peak_cpu_percent, float(s["cpu_percent"]))
+
+    for i in range(1, len(samples)):
+        prev = samples[i - 1]
+        curr = samples[i]
+        dt = int(curr["timestamp"]) - int(prev["timestamp"])
+        if dt <= 0:
+            continue
+
+        if dt > max_gap_seconds:
+            gap_seconds += dt
+            gap_count += 1
+            continue
+
+        monitored_seconds += dt
+
+        # Storage is consumed even when stopped (as long as container exists)
+        if curr.get("status") != "deleted":
+            prev_st = float(prev.get("storage_bytes") or 0)
+            curr_st = float(curr.get("storage_bytes") or 0)
+            storage_byte_seconds += ((prev_st + curr_st) / 2.0) * dt
+            storage_seconds += dt
+
+        if curr.get("status") == "running":
+            runtime_seconds += dt
+
+            same_boot = (
+                prev.get("status") == "running"
+                and prev.get("started_at") is not None
+                and prev.get("started_at") == curr.get("started_at")
+            )
+
+            # CPU accumulated nanoseconds -> core-hours
+            if curr.get("cpu_total_ns") is not None:
+                curr_cpu = int(curr["cpu_total_ns"])
+                prev_cpu = int(prev["cpu_total_ns"]) if prev.get("cpu_total_ns") is not None else None
+                if same_boot and prev_cpu is not None and curr_cpu >= prev_cpu:
+                    cpu_ns_total += curr_cpu - prev_cpu
+                else:
+                    if same_boot and prev_cpu is not None and curr_cpu < prev_cpu:
+                        counter_resets += 1
+                    cpu_ns_total += curr_cpu
+
+            # RAM working set integrated over time
+            curr_mem = curr.get("memory_bytes")
+            prev_mem = prev.get("memory_bytes")
+            if curr_mem is not None:
+                if prev.get("status") == "running" and prev_mem is not None:
+                    avg_mem = (float(prev_mem) + float(curr_mem)) / 2.0
+                else:
+                    avg_mem = float(curr_mem)
+                ram_byte_seconds += avg_mem * dt
+
+            # Cumulative network & block I/O counters
+            for col, acc_name in (
+                ("net_rx_bytes", "net_rx"),
+                ("net_tx_bytes", "net_tx"),
+                ("blk_read_bytes", "blk_read"),
+                ("blk_write_bytes", "blk_write"),
+            ):
+                curr_val = int(curr.get(col) or 0)
+                prev_val = int(prev.get(col) or 0)
+                if same_boot and curr_val >= prev_val:
+                    delta = curr_val - prev_val
+                else:
+                    delta = curr_val
+                if acc_name == "net_rx":
+                    net_rx_total += delta
+                elif acc_name == "net_tx":
+                    net_tx_total += delta
+                elif acc_name == "blk_read":
+                    blk_read_total += delta
+                elif acc_name == "blk_write":
+                    blk_write_total += delta
+
+    cpu_core_hours = cpu_ns_total / (1_000_000_000.0 * SECONDS_PER_HOUR)
+    avg_cpu_percent = (
+        (cpu_ns_total / 1_000_000_000.0) / float(runtime_seconds) * 100.0
+        if runtime_seconds > 0
+        else 0.0
+    )
+    ram_gb_hours = ram_byte_seconds / (BYTES_PER_GB * SECONDS_PER_HOUR)
+    avg_ram_gb = (
+        (ram_byte_seconds / float(runtime_seconds)) / BYTES_PER_GB
+        if runtime_seconds > 0
+        else 0.0
+    )
+    storage_gb_months = storage_byte_seconds / (BYTES_PER_GB * SECONDS_PER_MONTH)
+    avg_storage_gb = (
+        (storage_byte_seconds / float(storage_seconds)) / BYTES_PER_GB
+        if storage_seconds > 0
+        else float(samples[-1].get("storage_bytes") or 0) / BYTES_PER_GB
+    )
+
+    return {
+        "sample_count": len(samples),
+        "monitored_seconds": monitored_seconds,
+        "gap_seconds": gap_seconds,
+        "gap_count": gap_count,
+        "runtime_seconds": runtime_seconds,
+        "cpu_core_hours": cpu_core_hours,
+        "avg_cpu_percent": avg_cpu_percent,
+        "peak_cpu_percent": peak_cpu_percent,
+        "ram_gb_hours": ram_gb_hours,
+        "avg_ram_gb": avg_ram_gb,
+        "net_rx_gb": net_rx_total / BYTES_PER_GB,
+        "net_tx_gb": net_tx_total / BYTES_PER_GB,
+        "blk_read_gb": blk_read_total / BYTES_PER_GB,
+        "blk_write_gb": blk_write_total / BYTES_PER_GB,
+        "storage_gb_months": storage_gb_months,
+        "avg_storage_gb": avg_storage_gb,
+        "counter_resets": counter_resets,
+    }
+
+
+def _compute_share(
+    usage: Dict[str, Any],
+    total_cpu_ch: float,
+    total_ram_gbh: float,
+    total_runtime_s: int,
+) -> float:
+    """Compute a container's non-overlapping share of server-level costs."""
+    if total_cpu_ch > 0 and total_ram_gbh > 0:
+        return 0.70 * (usage["cpu_core_hours"] / total_cpu_ch) + 0.30 * (
+            usage["ram_gb_hours"] / total_ram_gbh
+        )
+    if total_cpu_ch > 0:
+        return usage["cpu_core_hours"] / total_cpu_ch
+    if total_ram_gbh > 0:
+        return usage["ram_gb_hours"] / total_ram_gbh
+    if total_runtime_s > 0:
+        return usage["runtime_seconds"] / float(total_runtime_s)
+    return 0.0
+
+
+def calculate_all_containers_cost(
+    start_ts: int,
+    end_ts: int,
+    db_path: str = DB_PATH,
+    settings: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """
+    Calculate measured usage and allocated hosting costs for all containers
+    in [start_ts, end_ts].
+    """
+    if settings is None:
+        settings = get_settings(db_path)
+
+    poll_interval = float(settings.get("poll_interval_seconds", 30.0))
+    max_gap = max(120, int(poll_interval * GAP_MULTIPLIER))
+
+    containers = get_all_containers(db_path)
+    metrics_by_cid = get_all_metrics_in_range(start_ts, end_ts, db_path)
+
+    usage_by_cid: Dict[str, Dict[str, Any]] = {}
+    for c in containers:
+        cid = c["id"]
+        samples = metrics_by_cid.get(cid, [])
+        usage_by_cid[cid] = _integrate_container_samples(samples, max_gap)
+
+    total_cpu_ch = sum(u["cpu_core_hours"] for u in usage_by_cid.values())
+    total_ram_gbh = sum(u["ram_gb_hours"] for u in usage_by_cid.values())
+    total_runtime_s = sum(u["runtime_seconds"] for u in usage_by_cid.values())
+    host_monitored_seconds = max(
+        (u["monitored_seconds"] for u in usage_by_cid.values()),
+        default=0,
+    )
+
+    effective_hours = host_monitored_seconds / SECONDS_PER_HOUR
+    requested_hours = max(0.0, (end_ts - start_ts) / SECONDS_PER_HOUR)
+
+    # Server-level costs over the actually monitored span
+    server_electricity_total = (
+        (float(settings["server_power_watts"]) / 1000.0)
+        * effective_hours
+        * float(settings["electricity_cost_per_kwh"])
+    )
+    server_fixed_infra_total = (
+        float(settings["monthly_internet_expense"])
+        + float(settings["monthly_hardware_depreciation"])
+    ) * (effective_hours / HOURS_PER_MONTH)
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for c in containers:
+        cid = c["id"]
+        u = usage_by_cid[cid]
+        share = _compute_share(u, total_cpu_ch, total_ram_gbh, total_runtime_s)
+
+        # Direct resource expenses (actual measured usage * configured unit rates)
+        cpu_expense = u["cpu_core_hours"] * float(settings["cpu_cost_per_core_hour"])
+        ram_expense = u["ram_gb_hours"] * float(settings["ram_cost_per_gb_hour"])
+        network_expense = (u["net_rx_gb"] + u["net_tx_gb"]) * float(settings["network_cost_per_gb"])
+        storage_expense = u["storage_gb_months"] * float(settings["storage_cost_per_gb_month"])
+        direct_expense = cpu_expense + ram_expense + network_expense + storage_expense
+
+        # Allocated server-level expenses (estimated pro-rata share)
+        electricity_allocation = server_electricity_total * share
+        fixed_infra_allocation = server_fixed_infra_total * share
+
+        subtotal = direct_expense + electricity_allocation + fixed_infra_allocation
+        overhead_pct_amount = subtotal * (float(settings["additional_overhead_percent"]) / 100.0)
+        infrastructure_overhead = fixed_infra_allocation + overhead_pct_amount
+
+        total_expense = direct_expense + electricity_allocation + infrastructure_overhead
+        coverage_pct = (
+            min(100.0, (u["monitored_seconds"] / float(end_ts - start_ts)) * 100.0)
+            if end_ts > start_ts
+            else 0.0
+        )
+
+        results[cid] = {
+            "container_id": cid,
+            "name": c["name"],
+            "short_id": c["short_id"],
+            "status": c["status"],
+            "runtime_hours": round(u["runtime_seconds"] / SECONDS_PER_HOUR, 3),
+            "monitored_hours": round(u["monitored_seconds"] / SECONDS_PER_HOUR, 3),
+            "gap_hours": round(u["gap_seconds"] / SECONDS_PER_HOUR, 3),
+            "gap_count": u["gap_count"],
+            "data_coverage_percent": round(coverage_pct, 1),
+            "avg_cpu_percent": round(u["avg_cpu_percent"], 2),
+            "peak_cpu_percent": round(u["peak_cpu_percent"], 2),
+            "cpu_core_hours": round(u["cpu_core_hours"], 4),
+            "avg_ram_gb": round(u["avg_ram_gb"], 4),
+            "ram_gb_hours": round(u["ram_gb_hours"], 4),
+            "net_rx_gb": round(u["net_rx_gb"], 4),
+            "net_tx_gb": round(u["net_tx_gb"], 4),
+            "blk_read_gb": round(u["blk_read_gb"], 4),
+            "blk_write_gb": round(u["blk_write_gb"], 4),
+            "storage_gb": round(u["avg_storage_gb"], 4),
+            "storage_gb_months": round(u["storage_gb_months"], 5),
+            "cpu_expense": round(cpu_expense, 2),
+            "ram_expense": round(ram_expense, 2),
+            "network_expense": round(network_expense, 2),
+            "storage_expense": round(storage_expense, 2),
+            "direct_expense": round(direct_expense, 2),
+            "electricity_allocation": round(electricity_allocation, 2),
+            "fixed_infra_allocation": round(fixed_infra_allocation, 2),
+            "overhead_percent_amount": round(overhead_pct_amount, 2),
+            "infrastructure_overhead": round(infrastructure_overhead, 2),
+            "estimated_allocated_expense": round(electricity_allocation + infrastructure_overhead, 2),
+            "total_expense": round(total_expense, 2),
+            "resource_share_percent": round(share * 100.0, 2),
+            "counter_resets": u["counter_resets"],
+            "sample_count": u["sample_count"],
+        }
+
+    total_server_expense = round(sum(r["total_expense"] for r in results.values()), 2)
+    return {
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "requested_hours": round(requested_hours, 2),
+        "effective_monitored_hours": round(effective_hours, 2),
+        "total_server_expense": total_server_expense,
+        "containers": results,
+    }
+
+
+def calculate_container_cost(
+    container_id: str,
+    start_ts: int,
+    end_ts: int,
+    db_path: str = DB_PATH,
+) -> Optional[Dict[str, Any]]:
+    """Calculate detailed cost & usage breakdown for a single container in [start_ts, end_ts]."""
+    all_res = calculate_all_containers_cost(start_ts, end_ts, db_path=db_path)
+    c_res = all_res["containers"].get(container_id)
+    if c_res is None:
+        return None
+    events = get_container_events(container_id, start_ts=start_ts, end_ts=end_ts, db_path=db_path)
+    restart_events = sum(1 for e in events if e["event_type"] == "restarted")
+    c_res["restart_events_in_range"] = restart_events
+    c_res["start_ts"] = start_ts
+    c_res["end_ts"] = end_ts
+    return c_res
+
+
+def calculate_cost_timeseries(
+    container_id: str,
+    start_ts: int,
+    end_ts: int,
+    db_path: str = DB_PATH,
+) -> List[Dict[str, Any]]:
+    """
+    Break [start_ts, end_ts] into hourly (<=48h) or daily (>48h) buckets
+    to plot hosting expense over time for a container.
+    """
+    span = max(1, end_ts - start_ts)
+    bucket_size = 3600 if span <= 48 * 3600 else 86400
+    settings = get_settings(db_path)
+    poll_interval = float(settings.get("poll_interval_seconds", 30.0))
+    max_gap = max(120, int(poll_interval * GAP_MULTIPLIER))
+
+    samples = get_container_metrics(container_id, start_ts=start_ts, end_ts=end_ts, db_path=db_path)
+    if not samples:
+        return []
+
+    buckets: Dict[int, List[Dict[str, Any]]] = {}
+    for s in samples:
+        b_start = (int(s["timestamp"]) // bucket_size) * bucket_size
+        buckets.setdefault(b_start, []).append(s)
+
+    series = []
+    for b_start in sorted(buckets.keys()):
+        b_samples = buckets[b_start]
+        u = _integrate_container_samples(b_samples, max_gap)
+        cpu_cost = u["cpu_core_hours"] * float(settings["cpu_cost_per_core_hour"])
+        ram_cost = u["ram_gb_hours"] * float(settings["ram_cost_per_gb_hour"])
+        net_cost = (u["net_rx_gb"] + u["net_tx_gb"]) * float(settings["network_cost_per_gb"])
+        storage_cost = u["storage_gb_months"] * float(settings["storage_cost_per_gb_month"])
+        direct = cpu_cost + ram_cost + net_cost + storage_cost
+        overhead = direct * (float(settings["additional_overhead_percent"]) / 100.0)
+        series.append(
+            {
+                "timestamp": b_start,
+                "direct_cost": round(direct, 2),
+                "total_cost_with_overhead": round(direct + overhead, 2),
+                "cpu_cost": round(cpu_cost, 2),
+                "ram_cost": round(ram_cost, 2),
+                "network_cost": round(net_cost, 2),
+                "storage_cost": round(storage_cost, 2),
+            }
+        )
+    return series

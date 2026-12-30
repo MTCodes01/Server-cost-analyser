@@ -1,0 +1,254 @@
+import os
+import tempfile
+import unittest
+
+from app import create_app
+from cost_calculator import BYTES_PER_GB, calculate_all_containers_cost, calculate_container_cost
+from database import get_connection, init_db, update_settings
+from monitor import extract_blkio_metrics, extract_cpu_metrics, extract_memory_metrics, extract_network_metrics
+
+
+class CostTrackerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp_dir.name, "test.db")
+        init_db(self.db_path)
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def _insert_container(self, cid, name, status="running", first_seen=1000, deleted_at=None):
+        with get_connection(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO containers
+                (id, short_id, name, image, status, created_at, started_at, restart_count, first_seen, last_seen, deleted_at)
+                VALUES (?, ?, ?, 'nginx:latest', ?, ?, '2026-01-01T00:00:00Z', 0, ?, ?, ?)
+                """,
+                (cid, cid[:12], name, status, first_seen, first_seen, first_seen + 3600, deleted_at),
+            )
+
+    def _insert_metric(
+        self,
+        cid,
+        ts,
+        status="running",
+        started_at="2026-01-01T00:00:00Z",
+        cpu_percent=50.0,
+        cpu_total_ns=0,
+        memory_bytes=0,
+        net_rx=0,
+        net_tx=0,
+        storage_bytes=0,
+    ):
+        with get_connection(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO metrics (
+                    container_id, timestamp, status, started_at, restart_count,
+                    cpu_percent, cpu_total_ns, memory_bytes, memory_limit_bytes,
+                    net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
+                    storage_bytes, writable_bytes, volume_bytes, uptime_seconds
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?, 0, 100)
+                """,
+                (
+                    cid,
+                    ts,
+                    status,
+                    started_at,
+                    cpu_percent,
+                    cpu_total_ns,
+                    memory_bytes,
+                    net_rx,
+                    net_tx,
+                    storage_bytes,
+                    storage_bytes,
+                ),
+            )
+
+    def test_time_weighted_cost_calculation(self):
+        update_settings(
+            {
+                "electricity_cost_per_kwh": 10.0,
+                "server_power_watts": 100.0,
+                "cpu_cost_per_core_hour": 2.0,
+                "ram_cost_per_gb_hour": 1.0,
+                "storage_cost_per_gb_month": 30.0,
+                "network_cost_per_gb": 5.0,
+                "monthly_internet_expense": 720.0,
+                "monthly_hardware_depreciation": 720.0,
+                "additional_overhead_percent": 10.0,
+                "poll_interval_seconds": 30.0,
+            },
+            self.db_path,
+        )
+
+        self._insert_container("c1" * 32, "web")
+        # 1 hour = 3600s in 60s steps (61 samples) -> 1.0 core-hour, 2 GB RAM, 1 GB RX, 1 GB TX, 10 GB storage
+        base_ts = 1_700_000_000
+        for i in range(61):
+            ts = base_ts + i * 60
+            frac = i / 60.0
+            self._insert_metric(
+                "c1" * 32,
+                ts,
+                cpu_percent=100.0,
+                cpu_total_ns=int(frac * 3600 * 1_000_000_000),
+                memory_bytes=int(2 * BYTES_PER_GB),
+                net_rx=int(frac * 1 * BYTES_PER_GB),
+                net_tx=int(frac * 1 * BYTES_PER_GB),
+                storage_bytes=int(10 * BYTES_PER_GB),
+            )
+
+        res = calculate_container_cost("c1" * 32, base_ts, base_ts + 3600, db_path=self.db_path)
+        self.assertIsNotNone(res)
+        self.assertAlmostEqual(res["runtime_hours"], 1.0, places=3)
+        self.assertAlmostEqual(res["cpu_core_hours"], 1.0, places=3)
+        self.assertAlmostEqual(res["avg_cpu_percent"], 100.0, places=1)
+        self.assertAlmostEqual(res["avg_ram_gb"], 2.0, places=3)
+        self.assertAlmostEqual(res["net_rx_gb"], 1.0, places=3)
+        self.assertAlmostEqual(res["net_tx_gb"], 1.0, places=3)
+        self.assertAlmostEqual(res["cpu_expense"], 2.0, places=2)
+        self.assertAlmostEqual(res["ram_expense"], 2.0, places=2)
+        self.assertAlmostEqual(res["network_expense"], 10.0, places=2)
+        # 10 GB for 1/720 month * 30 = 0.4167 -> 0.42
+        self.assertAlmostEqual(res["storage_expense"], 0.42, places=2)
+        # 100W * 1h = 0.1 kWh * 10 = 1.0
+        self.assertAlmostEqual(res["electricity_allocation"], 1.0, places=2)
+        # Fixed infra = (720 + 720) / 720 * 1h = 2.0; subtotal = 14.4167 + 1.0 + 2.0 = 17.4167; +10% = 1.7417
+        # Total = 17.4167 + 1.7417 = 19.16
+        self.assertAlmostEqual(res["total_expense"], 19.16, places=2)
+
+    def test_counter_reset_and_restart(self):
+        self._insert_container("c2" * 32, "worker")
+        base_ts = 1_700_000_000
+        # First boot: 0 -> 0.5 core-hours over 30s
+        self._insert_metric("c2" * 32, base_ts, started_at="2026-01-01T00:00:00Z", cpu_total_ns=0, net_rx=0)
+        self._insert_metric(
+            "c2" * 32,
+            base_ts + 30,
+            started_at="2026-01-01T00:00:00Z",
+            cpu_total_ns=1800 * 1_000_000_000,
+            net_rx=int(0.5 * BYTES_PER_GB),
+        )
+        # Restarted: new started_at, counters reset and accumulated 0.25 core-hours
+        self._insert_metric(
+            "c2" * 32,
+            base_ts + 60,
+            started_at="2026-01-01T00:00:45Z",
+            cpu_total_ns=900 * 1_000_000_000,
+            net_rx=int(0.25 * BYTES_PER_GB),
+        )
+
+        res = calculate_container_cost("c2" * 32, base_ts, base_ts + 60, db_path=self.db_path)
+        self.assertAlmostEqual(res["cpu_core_hours"], 0.75, places=4)
+        self.assertAlmostEqual(res["net_rx_gb"], 0.75, places=4)
+
+    def test_monitoring_gap_not_assumed_zero(self):
+        self._insert_container("c3" * 32, "db")
+        base_ts = 1_700_000_000
+        self._insert_metric("c3" * 32, base_ts, cpu_total_ns=0)
+        self._insert_metric("c3" * 32, base_ts + 30, cpu_total_ns=30 * 1_000_000_000)
+        # 10 minute gap (600s > max_gap)
+        self._insert_metric("c3" * 32, base_ts + 630, cpu_total_ns=60 * 1_000_000_000)
+        self._insert_metric("c3" * 32, base_ts + 660, cpu_total_ns=90 * 1_000_000_000)
+
+        res = calculate_container_cost("c3" * 32, base_ts, base_ts + 660, db_path=self.db_path)
+        self.assertEqual(res["gap_count"], 1)
+        self.assertAlmostEqual(res["monitored_hours"], 60.0 / 3600.0, places=3)
+        self.assertLess(res["data_coverage_percent"], 20.0)
+
+    def test_no_double_counting_electricity_across_containers(self):
+        update_settings(
+            {
+                "electricity_cost_per_kwh": 10.0,
+                "server_power_watts": 1000.0,  # 1 kW -> ₹10/hr
+                "poll_interval_seconds": 30.0,
+            },
+            self.db_path,
+        )
+        self._insert_container("a1" * 32, "alpha")
+        self._insert_container("b1" * 32, "beta")
+        base_ts = 1_700_000_000
+        for i in range(61):
+            ts = base_ts + i * 60
+            self._insert_metric("a1" * 32, ts, cpu_total_ns=i * 60 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+            self._insert_metric("b1" * 32, ts, cpu_total_ns=i * 60 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+
+        all_res = calculate_all_containers_cost(base_ts, base_ts + 3600, db_path=self.db_path)
+        e1 = all_res["containers"]["a1" * 32]["electricity_allocation"]
+        e2 = all_res["containers"]["b1" * 32]["electricity_allocation"]
+        self.assertAlmostEqual(e1 + e2, 10.0, places=2)
+
+    def test_deleted_container_retains_history(self):
+        self._insert_container("d1" * 32, "old-app", status="deleted", deleted_at=1_700_001_000)
+        self._insert_metric("d1" * 32, 1_700_000_000, cpu_total_ns=0, memory_bytes=int(BYTES_PER_GB))
+        self._insert_metric("d1" * 32, 1_700_000_060, cpu_total_ns=60 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+
+        res = calculate_container_cost("d1" * 32, 1_700_000_000, 1_700_000_060, db_path=self.db_path)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["status"], "deleted")
+        self.assertGreater(res["cpu_core_hours"], 0)
+
+    def test_docker_stats_extractors(self):
+        sample_stats = {
+            "cpu_stats": {
+                "cpu_usage": {"total_usage": 2_000_000_000, "percpu_usage": [1_000_000_000, 1_000_000_000]},
+                "system_cpu_usage": 20_000_000_000,
+                "online_cpus": 2,
+            },
+            "precpu_stats": {
+                "cpu_usage": {"total_usage": 1_000_000_000},
+                "system_cpu_usage": 10_000_000_000,
+            },
+            "memory_stats": {
+                "usage": 500_000_000,
+                "limit": 2_000_000_000,
+                "stats": {"inactive_file": 100_000_000},
+            },
+            "networks": {
+                "eth0": {"rx_bytes": 1234, "tx_bytes": 5678},
+            },
+            "blkio_stats": {
+                "io_service_bytes_recursive": [
+                    {"op": "Read", "value": 1000},
+                    {"op": "Write", "value": 2000},
+                ]
+            },
+        }
+        cpu_pct, cpu_ns = extract_cpu_metrics(sample_stats)
+        self.assertAlmostEqual(cpu_pct, 20.0, places=2)
+        self.assertEqual(cpu_ns, 2_000_000_000)
+        mem, lim = extract_memory_metrics(sample_stats)
+        self.assertEqual(mem, 400_000_000)
+        self.assertEqual(lim, 2_000_000_000)
+        self.assertEqual(extract_network_metrics(sample_stats), (1234, 5678))
+        self.assertEqual(extract_blkio_metrics(sample_stats), (1000, 2000))
+
+    def test_flask_routes_and_api(self):
+        self._insert_container("f1" * 32, "api-service")
+        self._insert_metric("f1" * 32, 1_700_000_000, cpu_total_ns=0)
+        self._insert_metric("f1" * 32, 1_700_000_060, cpu_total_ns=60 * 1_000_000_000)
+
+        app = create_app(db_path=self.db_path, start_monitor=False)
+        client = app.test_client()
+
+        for path in ("/", "/calculator", "/settings", "/container/" + "f1" * 32):
+            resp = client.get(path)
+            self.assertEqual(resp.status_code, 200, f"GET {path} failed")
+
+        resp = client.get("/api/dashboard")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["total_containers"], 1)
+
+        resp = client.get(f"/api/calculate?container_id={'f1' * 32}&start=1700000000&end=1700000060")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("total_expense", resp.get_json()["result"])
+
+        resp = client.post("/api/settings", json={"electricity_cost_per_kwh": 9.5})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["settings"]["electricity_cost_per_kwh"], 9.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

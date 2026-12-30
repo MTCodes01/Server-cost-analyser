@@ -1,0 +1,462 @@
+import logging
+import re
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional, Tuple
+
+import docker
+from docker.errors import APIError, DockerException, NotFound
+
+from config import DB_PATH, DEFAULT_POLL_INTERVAL
+from database import get_connection, get_settings
+
+logger = logging.getLogger("cost_tracker.monitor")
+
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(Z|[+-]\d{2}:\d{2})?$")
+
+
+def parse_docker_timestamp(ts_str: Optional[str]) -> Optional[int]:
+    """Parse Docker RFC3339Nano timestamp into Unix epoch seconds."""
+    if not ts_str or ts_str.startswith("0001-01-01"):
+        return None
+    try:
+        # Python 3.11+ handles up to 6 fractional digits; Docker can emit 9 (nanoseconds)
+        def _clamp_frac(match: re.Match) -> str:
+            frac = match.group(1)[:6].ljust(6, "0")
+            tz = match.group(2) or ""
+            return f".{frac}{tz}"
+
+        cleaned = _ISO_FRAC_RE.sub(_clamp_frac, ts_str.strip())
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except Exception:
+        return None
+
+
+def extract_cpu_metrics(
+    stats: Dict[str, Any],
+    prev_cpu_ns: Optional[int] = None,
+    prev_ts: Optional[int] = None,
+    now_ts: Optional[int] = None,
+) -> Tuple[Optional[float], Optional[int]]:
+    """
+    Extract (cpu_percent, cpu_total_ns) from Docker stats.
+    cpu_percent is scaled so 100.0% = 1 full CPU core (matching core-hours).
+    """
+    cpu_stats = stats.get("cpu_stats") or {}
+    precpu_stats = stats.get("precpu_stats") or {}
+
+    cpu_usage = cpu_stats.get("cpu_usage") or {}
+    total_usage = cpu_usage.get("total_usage")
+    if total_usage is None:
+        return None, None
+    total_usage = int(total_usage)
+
+    # Determine online CPUs
+    online_cpus = cpu_stats.get("online_cpus")
+    if not online_cpus:
+        percpu = cpu_usage.get("percpu_usage")
+        online_cpus = len(percpu) if percpu else 1
+
+    # Primary calculation using Docker's precpu_stats
+    pre_total = (precpu_stats.get("cpu_usage") or {}).get("total_usage")
+    sys_usage = cpu_stats.get("system_cpu_usage")
+    pre_sys_usage = precpu_stats.get("system_cpu_usage")
+
+    if (
+        pre_total is not None
+        and sys_usage is not None
+        and pre_sys_usage is not None
+        and int(sys_usage) > int(pre_sys_usage)
+        and total_usage >= int(pre_total)
+    ):
+        cpu_delta = total_usage - int(pre_total)
+        sys_delta = int(sys_usage) - int(pre_sys_usage)
+        cpu_percent = (cpu_delta / sys_delta) * float(online_cpus) * 100.0
+        return round(cpu_percent, 4), total_usage
+
+    # Fallback using our previous sample if precpu_stats is unavailable
+    if (
+        prev_cpu_ns is not None
+        and prev_ts is not None
+        and now_ts is not None
+        and now_ts > prev_ts
+        and total_usage >= prev_cpu_ns
+    ):
+        dt_ns = (now_ts - prev_ts) * 1_000_000_000
+        cpu_percent = ((total_usage - prev_cpu_ns) / dt_ns) * 100.0
+        return round(cpu_percent, 4), total_usage
+
+    return 0.0, total_usage
+
+
+def extract_memory_metrics(stats: Dict[str, Any]) -> Tuple[Optional[int], Optional[int]]:
+    """Extract (working_set_bytes, limit_bytes) from Docker stats."""
+    mem = stats.get("memory_stats") or {}
+    usage = mem.get("usage")
+    if usage is None:
+        return None, None
+    usage = int(usage)
+    mem_details = mem.get("stats") or {}
+    # cgroups v2 uses inactive_file; cgroups v1 uses cache
+    cache = int(mem_details.get("inactive_file", mem_details.get("cache", 0)) or 0)
+    working_set = max(0, usage - cache)
+    limit = mem.get("limit")
+    return working_set, int(limit) if limit is not None else None
+
+
+def extract_network_metrics(stats: Dict[str, Any]) -> Tuple[int, int]:
+    """Sum cumulative (rx_bytes, tx_bytes) across all container network interfaces."""
+    networks = stats.get("networks") or {}
+    rx_total = 0
+    tx_total = 0
+    for iface in networks.values():
+        if isinstance(iface, dict):
+            rx_total += int(iface.get("rx_bytes", 0) or 0)
+            tx_total += int(iface.get("tx_bytes", 0) or 0)
+    return rx_total, tx_total
+
+
+def extract_blkio_metrics(stats: Dict[str, Any]) -> Tuple[int, int]:
+    """Sum cumulative (read_bytes, write_bytes) from blkio_stats."""
+    blkio = stats.get("blkio_stats") or {}
+    entries = blkio.get("io_service_bytes_recursive") or []
+    read_bytes = 0
+    write_bytes = 0
+    for entry in entries:
+        op = str(entry.get("op", "")).lower()
+        val = int(entry.get("value", 0) or 0)
+        if op == "read":
+            read_bytes += val
+        elif op == "write":
+            write_bytes += val
+    return read_bytes, write_bytes
+
+
+class DockerMonitor:
+    """Single background monitor that polls Docker read-only and writes to SQLite."""
+
+    def __init__(self, db_path: str = DB_PATH):
+        self.db_path = db_path
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._client: Optional[docker.DockerClient] = None
+        self._volume_sizes_cache: Dict[str, int] = {}
+        self._last_df_at: float = 0.0
+
+    def _get_client(self) -> docker.DockerClient:
+        if self._client is None:
+            self._client = docker.from_env()
+        return self._client
+
+    def _refresh_volume_sizes(self, client: docker.DockerClient, now_mono: float) -> Dict[str, int]:
+        """
+        Fetch volume sizes via docker.df() every 5 minutes, pro-rated by RefCount
+        to avoid double-counting shared volumes.
+        """
+        if now_mono - self._last_df_at < 300.0 and self._volume_sizes_cache:
+            return self._volume_sizes_cache
+        try:
+            df_data = client.df()
+            volumes = df_data.get("Volumes") or []
+            new_cache: Dict[str, int] = {}
+            for vol in volumes:
+                name = vol.get("Name")
+                usage = vol.get("UsageData") or {}
+                size = int(usage.get("Size", 0) or 0)
+                ref_count = int(usage.get("RefCount", 1) or 1)
+                if name and size > 0:
+                    new_cache[name] = size // max(ref_count, 1)
+            self._volume_sizes_cache = new_cache
+            self._last_df_at = now_mono
+        except Exception as exc:
+            logger.debug("Unable to refresh volume df() sizes: %s", exc)
+        return self._volume_sizes_cache
+
+    def poll_once(self) -> int:
+        """Perform a single read-only poll of all Docker containers and persist metrics."""
+        now_ts = int(time.time())
+        now_mono = time.monotonic()
+
+        try:
+            client = self._get_client()
+            containers = client.containers.list(all=True)
+        except DockerException as exc:
+            self._client = None
+            logger.warning("Docker daemon unreachable: %s", exc)
+            with get_connection(self.db_path) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO monitor_heartbeats (timestamp, containers_polled, status, message)
+                    VALUES (?, 0, 'docker_unavailable', ?)
+                    """,
+                    (now_ts, str(exc)[:500]),
+                )
+            return 0
+
+        vol_sizes = self._refresh_volume_sizes(client, now_mono)
+        seen_ids = set()
+        polled_count = 0
+
+        with get_connection(self.db_path) as conn:
+            # Load existing known containers for event/restart/deletion detection
+            existing_rows = conn.execute(
+                "SELECT id, status, started_at, restart_count, deleted_at FROM containers"
+            ).fetchall()
+            existing_map = {r["id"]: dict(r) for r in existing_rows}
+
+            # Load last metric per container for fallback CPU calc & counter reset detection
+            last_metric_rows = conn.execute(
+                """
+                SELECT m.container_id, m.timestamp, m.cpu_total_ns, m.net_rx_bytes, m.net_tx_bytes
+                FROM metrics m
+                INNER JOIN (
+                    SELECT container_id, MAX(timestamp) AS max_ts
+                    FROM metrics
+                    GROUP BY container_id
+                ) latest
+                ON m.container_id = latest.container_id AND m.timestamp = latest.max_ts
+                """
+            ).fetchall()
+            last_metric_map = {r["container_id"]: dict(r) for r in last_metric_rows}
+
+            for container in containers:
+                cid = container.id
+                seen_ids.add(cid)
+                short_id = container.short_id
+                name = container.name.lstrip("/")
+                attrs = container.attrs or {}
+                state = attrs.get("State") or {}
+                status = (state.get("Status") or container.status or "unknown").lower()
+                started_at_str = state.get("StartedAt")
+                started_epoch = parse_docker_timestamp(started_at_str)
+                created_epoch = parse_docker_timestamp(attrs.get("Created"))
+                restart_count = int(attrs.get("RestartCount", 0) or 0)
+
+                image_tags = getattr(container.image, "tags", None) or []
+                image_name = image_tags[0] if image_tags else (attrs.get("Config") or {}).get("Image", "unknown")
+
+                prev = existing_map.get(cid)
+                if prev is None:
+                    conn.execute(
+                        """
+                        INSERT INTO containers
+                        (id, short_id, name, image, status, created_at, started_at, restart_count, first_seen, last_seen, deleted_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                        """,
+                        (
+                            cid,
+                            short_id,
+                            name,
+                            image_name,
+                            status,
+                            created_epoch,
+                            started_at_str,
+                            restart_count,
+                            now_ts,
+                            now_ts,
+                        ),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO container_events (container_id, timestamp, event_type, details)
+                        VALUES (?, ?, 'created', ?)
+                        """,
+                        (cid, now_ts, f"Container '{name}' discovered ({status})"),
+                    )
+                else:
+                    # Detect restarts & status transitions
+                    if prev["restart_count"] is not None and restart_count > int(prev["restart_count"]):
+                        conn.execute(
+                            """
+                            INSERT INTO container_events (container_id, timestamp, event_type, details)
+                            VALUES (?, ?, 'restarted', ?)
+                            """,
+                            (cid, now_ts, f"Restart count increased {prev['restart_count']} -> {restart_count}"),
+                        )
+                    elif (
+                        status == "running"
+                        and prev["started_at"]
+                        and started_at_str
+                        and started_at_str != prev["started_at"]
+                    ):
+                        conn.execute(
+                            """
+                            INSERT INTO container_events (container_id, timestamp, event_type, details)
+                            VALUES (?, ?, 'restarted', ?)
+                            """,
+                            (cid, now_ts, f"Container StartedAt changed ({prev['started_at']} -> {started_at_str})"),
+                        )
+                    elif status != prev["status"]:
+                        ev_type = "started" if status == "running" else ("stopped" if prev["status"] == "running" else status)
+                        conn.execute(
+                            """
+                            INSERT INTO container_events (container_id, timestamp, event_type, details)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (cid, now_ts, ev_type, f"Status changed {prev['status']} -> {status}"),
+                        )
+
+                    conn.execute(
+                        """
+                        UPDATE containers
+                        SET short_id = ?, name = ?, image = ?, status = ?, started_at = ?,
+                            restart_count = ?, last_seen = ?, deleted_at = NULL
+                        WHERE id = ?
+                        """,
+                        (short_id, name, image_name, status, started_at_str, restart_count, now_ts, cid),
+                    )
+
+                # Inspect container with size=True to get writable layer SizeRw (avoids double-counting shared images)
+                writable_bytes = 0
+                volume_bytes = 0
+                try:
+                    sized_info = client.api.inspect_container(cid, size=True)
+                    writable_bytes = int(sized_info.get("SizeRw", 0) or 0)
+                    mounts = sized_info.get("Mounts") or []
+                    for m in mounts:
+                        if m.get("Type") == "volume":
+                            vname = m.get("Name")
+                            if vname and vname in vol_sizes:
+                                volume_bytes += vol_sizes[vname]
+                except (NotFound, APIError) as exc:
+                    logger.debug("inspect_container(size=True) failed for %s: %s", short_id, exc)
+
+                storage_bytes = writable_bytes + volume_bytes
+
+                cpu_percent = None
+                cpu_total_ns = None
+                mem_bytes = None
+                mem_limit = None
+                net_rx = 0
+                net_tx = 0
+                blk_read = 0
+                blk_write = 0
+                uptime_seconds = 0
+
+                if status == "running":
+                    if started_epoch is not None and now_ts >= started_epoch:
+                        uptime_seconds = now_ts - started_epoch
+                    try:
+                        stats = container.stats(stream=False)
+                        prev_m = last_metric_map.get(cid)
+                        cpu_percent, cpu_total_ns = extract_cpu_metrics(
+                            stats,
+                            prev_cpu_ns=prev_m["cpu_total_ns"] if prev_m else None,
+                            prev_ts=prev_m["timestamp"] if prev_m else None,
+                            now_ts=now_ts,
+                        )
+                        mem_bytes, mem_limit = extract_memory_metrics(stats)
+                        net_rx, net_tx = extract_network_metrics(stats)
+                        blk_read, blk_write = extract_blkio_metrics(stats)
+
+                        # Detect counter reset
+                        if prev_m and prev_m.get("cpu_total_ns") is not None and cpu_total_ns is not None:
+                            if cpu_total_ns < int(prev_m["cpu_total_ns"]):
+                                conn.execute(
+                                    """
+                                    INSERT INTO container_events (container_id, timestamp, event_type, details)
+                                    VALUES (?, ?, 'counter_reset', 'Cumulative CPU counter reset detected')
+                                    """,
+                                    (cid, now_ts),
+                                )
+                    except (NotFound, APIError, DockerException) as exc:
+                        logger.debug("stats() failed for %s: %s", short_id, exc)
+
+                conn.execute(
+                    """
+                    INSERT INTO metrics (
+                        container_id, timestamp, status, started_at, restart_count,
+                        cpu_percent, cpu_total_ns, memory_bytes, memory_limit_bytes,
+                        net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
+                        storage_bytes, writable_bytes, volume_bytes, uptime_seconds
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cid,
+                        now_ts,
+                        status,
+                        started_at_str,
+                        restart_count,
+                        cpu_percent,
+                        cpu_total_ns,
+                        mem_bytes,
+                        mem_limit,
+                        net_rx,
+                        net_tx,
+                        blk_read,
+                        blk_write,
+                        storage_bytes,
+                        writable_bytes,
+                        volume_bytes,
+                        uptime_seconds,
+                    ),
+                )
+                polled_count += 1
+
+            # Mark containers that disappeared as deleted (never delete historical metrics!)
+            for cid, prev in existing_map.items():
+                if cid not in seen_ids and prev["deleted_at"] is None:
+                    conn.execute(
+                        "UPDATE containers SET status = 'deleted', deleted_at = ? WHERE id = ?",
+                        (now_ts, cid),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO container_events (container_id, timestamp, event_type, details)
+                        VALUES (?, ?, 'deleted', 'Container no longer present on Docker host; historical data retained')
+                        """,
+                        (cid, now_ts),
+                    )
+
+            conn.execute(
+                """
+                INSERT INTO monitor_heartbeats (timestamp, containers_polled, status, message)
+                VALUES (?, ?, 'ok', NULL)
+                """,
+                (now_ts, polled_count),
+            )
+
+        return polled_count
+
+    def _run_loop(self) -> None:
+        logger.info("Docker background monitor started.")
+        with get_connection(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO monitor_heartbeats (timestamp, containers_polled, status, message)
+                VALUES (?, 0, 'started', 'Monitor process started')
+                """,
+                (int(time.time()),),
+            )
+
+        while not self._stop_event.is_set():
+            try:
+                self.poll_once()
+            except Exception as exc:
+                logger.exception("Unexpected error in monitor loop: %s", exc)
+
+            try:
+                settings = get_settings(self.db_path)
+                interval = max(10.0, min(300.0, float(settings.get("poll_interval_seconds", DEFAULT_POLL_INTERVAL))))
+            except Exception:
+                interval = float(DEFAULT_POLL_INTERVAL)
+
+            self._stop_event.wait(interval)
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="docker-monitor", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)

@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Cost Calculator — Docker Cost Tracker{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">Date Range Cost Calculator</h1>
+        <p class="page-subtitle">Calculate the exact hosting expense for any container between two dates</p>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="quick-filters" id="quick-filters">
+        <button class="btn btn-secondary active" data-preset="24h">Last 24 hours</button>
+        <button class="btn btn-secondary" data-preset="7d">Last 7 days</button>
+        <button class="btn btn-secondary" data-preset="30d">Last 30 days</button>
+        <button class="btn btn-secondary" data-preset="this_month">This month</button>
+        <button class="btn btn-secondary" data-preset="last_month">Last month</button>
+        <button class="btn btn-secondary" data-preset="custom">Custom date range</button>
+    </div>
+
+    <div class="controls-row">
+        <div class="form-group" style="flex: 1; min-width: 240px;">
+            <label for="calc-container">Docker Container</label>
+            <select id="calc-container"></select>
+        </div>
+        <div class="form-group">
+            <label for="calc-start">Start Date &amp; Time</label>
+            <input type="datetime-local" id="calc-start">
+        </div>
+        <div class="form-group">
+            <label for="calc-end">End Date &amp; Time</label>
+            <input type="datetime-local" id="calc-end">
+        </div>
+        <div class="form-group" style="min-width: auto;">
+            <button class="btn" id="calc-submit">Calculate Cost</button>
+        </div>
+    </div>
+</div>
+
+<div id="calc-notice" class="notice hidden"></div>
+
+<div class="panel hidden" id="calc-results-panel">
+    <div class="panel-header">
+        <div>
+            <h2 class="panel-title" id="calc-result-title">Hosting Expense Breakdown</h2>
+            <p class="muted" id="calc-result-meta" style="font-size: 12px;"></p>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+            <span class="tag-measured">Measured Usage</span>
+            <span class="tag-estimated">Estimated Allocation</span>
+        </div>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Metric</th>
+                    <th>Type</th>
+                    <th>Result</th>
+                </tr>
+            </thead>
+            <tbody id="calc-results-tbody"></tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/calculator.js') }}"></script>
+{% endblock %}

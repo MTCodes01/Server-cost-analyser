@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block title %}{% if container %}{{ container.name }} — Container Details{% else %}Container Not Found{% endif %}{% endblock %}
+
+{% block content %}
+{% if not container %}
+<div class="panel">
+    <h1 class="page-title">Container Not Found</h1>
+    <p class="muted" style="margin-top:8px;">No container with this ID exists in the database.</p>
+    <a href="/" class="btn" style="display:inline-block; margin-top:14px;">Back to Dashboard</a>
+</div>
+{% else %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">{{ container.name }} <span class="badge badge-{{ container.status }}">{{ container.status }}</span></h1>
+        <p class="page-subtitle mono">{{ container.short_id }} · {{ container.image }}</p>
+    </div>
+    <div style="display:flex; gap:10px;">
+        <a href="/calculator?container_id={{ container.id }}" class="btn btn-secondary">Open in Calculator</a>
+        <a href="/" class="btn btn-secondary">Back to Dashboard</a>
+    </div>
+</div>
+
+<div class="cards-grid">
+    <div class="card">
+        <div class="card-label">Current CPU</div>
+        <div class="card-value" id="cur-cpu">-</div>
+        <div class="card-sub">Instantaneous core %</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Current RAM</div>
+        <div class="card-value" id="cur-ram">-</div>
+        <div class="card-sub">Working set memory</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Storage Consumed</div>
+        <div class="card-value" id="cur-storage">-</div>
+        <div class="card-sub">Writable layer + pro-rated volumes</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Uptime &amp; Restarts</div>
+        <div class="card-value" id="cur-uptime">-</div>
+        <div class="card-sub" id="cur-restarts">-</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Lifetime Hosting Expense</div>
+        <div class="card-value" id="lifetime-cost">-</div>
+        <div class="card-sub" id="lifetime-since">-</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Selected Range Expense</div>
+        <div class="card-value" id="range-cost">-</div>
+        <div class="card-sub" id="range-coverage">-</div>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="quick-filters" id="detail-presets">
+        <button class="btn btn-secondary active" data-preset="24h">Last 24 hours</button>
+        <button class="btn btn-secondary" data-preset="7d">Last 7 days</button>
+        <button class="btn btn-secondary" data-preset="30d">Last 30 days</button>
+        <button class="btn btn-secondary" data-preset="this_month">This month</button>
+        <button class="btn btn-secondary" data-preset="custom">Custom</button>
+    </div>
+    <div class="controls-row" style="margin-bottom:0;">
+        <div class="form-group">
+            <label for="detail-start">Start Date &amp; Time</label>
+            <input type="datetime-local" id="detail-start">
+        </div>
+        <div class="form-group">
+            <label for="detail-end">End Date &amp; Time</label>
+            <input type="datetime-local" id="detail-end">
+        </div>
+        <div class="form-group" style="min-width:auto;">
+            <button class="btn" id="detail-apply">Recalculate</button>
+        </div>
+    </div>
+</div>
+
+<div class="charts-grid">
+    <div class="panel">
+        <div class="panel-header"><h2 class="panel-title">Historical CPU Usage (%)</h2></div>
+        <div class="chart-box"><canvas id="chart-cpu"></canvas></div>
+    </div>
+    <div class="panel">
+        <div class="panel-header"><h2 class="panel-title">Historical RAM Usage (MB)</h2></div>
+        <div class="chart-box"><canvas id="chart-ram"></canvas></div>
+    </div>
+    <div class="panel">
+        <div class="panel-header"><h2 class="panel-title">Network Traffic (KB/s)</h2></div>
+        <div class="chart-box"><canvas id="chart-net"></canvas></div>
+    </div>
+    <div class="panel">
+        <div class="panel-header"><h2 class="panel-title">Storage Consumption (GB)</h2></div>
+        <div class="chart-box"><canvas id="chart-storage"></canvas></div>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2 class="panel-title">Hosting Expense Over Time (₹)</h2></div>
+    <div class="chart-box"><canvas id="chart-cost"></canvas></div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2 class="panel-title">Lifecycle &amp; Restart Events</h2></div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Time</th>
+                    <th>Event</th>
+                    <th>Details</th>
+                </tr>
+            </thead>
+            <tbody id="events-tbody">
+                <tr><td colspan="3" class="muted">Loading events...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<script>
+    window.CONTAINER_ID = {{ container.id | tojson }};
+</script>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if container %}
+<script src="{{ url_for('static', filename='js/container.js') }}"></script>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,16 @@
+services:
+  cost-tracker:
+    build: .
+    container_name: docker-cost-tracker
+    restart: unless-stopped
+    ports:
+      - "5050:5050"
+    volumes:
+      # Read-only Docker socket access (never exposes Docker publicly, never modifies containers)
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Persistent SQLite database
+      - ./data:/app/data
+    environment:
+      - DATA_DIR=/app/data
+      - POLL_INTERVAL=30
+      - PORT=5050

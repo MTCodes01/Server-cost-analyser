@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Settings — Docker Cost Tracker{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">Cost &amp; Monitoring Configuration</h1>
+        <p class="page-subtitle">Configure electricity, compute, storage, network, and server overhead rates (in ₹)</p>
+    </div>
+</div>
+
+<div id="settings-notice" class="notice hidden"></div>
+
+<div class="panel">
+    <form id="settings-form">
+        <div class="settings-grid" id="settings-fields">
+            <p class="muted">Loading settings...</p>
+        </div>
+        <div style="display:flex; gap:10px;">
+            <button type="submit" class="btn">Save Settings</button>
+            <button type="button" class="btn btn-secondary" id="settings-reset">Reset to Defaults</button>
+        </div>
+    </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/settings.js') }}"></script>
+{% endblock %}

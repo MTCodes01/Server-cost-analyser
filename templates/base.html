@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Docker Container Cost Tracker{% endblock %}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+</head>
+<body>
+    <header class="topbar">
+        <div class="container topbar-inner">
+            <a href="/" class="brand">
+                <span class="brand-dot"></span>
+                Docker Cost Tracker
+            </a>
+            <nav class="nav">
+                <a href="/" class="nav-link {% if active_page == 'dashboard' %}active{% endif %}">Dashboard</a>
+                <a href="/calculator" class="nav-link {% if active_page == 'calculator' %}active{% endif %}">Cost Calculator</a>
+                <a href="/settings" class="nav-link {% if active_page == 'settings' %}active{% endif %}">Settings</a>
+            </nav>
+            <div class="monitor-pill" id="monitor-pill" title="Background monitor status">
+                <span class="pill-dot"></span>
+                <span id="monitor-pill-text">Connecting...</span>
+            </div>
+        </div>
+    </header>
+
+    <main class="container main-content">
+        {% block content %}{% endblock %}
+    </main>
+
+    <script src="{{ url_for('static', filename='js/common.js') }}"></script>
+    {% block scripts %}{% endblock %}
+</body>
+</html>
