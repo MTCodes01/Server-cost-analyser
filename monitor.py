@@ -205,22 +205,16 @@ class DockerMonitor:
         def _collect_container_data(container: Any) -> Dict[str, Any]:
             cid = container.id
             short_id = container.short_id
-            name = container.name.lstrip("/")
-            attrs = container.attrs or {}
-            state = attrs.get("State") or {}
-            status = (state.get("Status") or container.status or "unknown").lower()
-            started_at_str = state.get("StartedAt")
-            started_epoch = parse_docker_timestamp(started_at_str)
-            created_epoch = parse_docker_timestamp(attrs.get("Created"))
-            restart_count = int(attrs.get("RestartCount", 0) or 0)
-            image_name = (attrs.get("Config") or {}).get("Image") or attrs.get("Image", "unknown")
+            name = (container.name or short_id).lstrip("/")
+            list_attrs = container.attrs or {}
 
             writable_bytes = 0
             volume_bytes = 0
+            inspect_attrs: Dict[str, Any] = {}
             try:
-                sized_info = client.api.inspect_container(cid, size=True)
-                writable_bytes = int(sized_info.get("SizeRw", 0) or 0)
-                mounts = sized_info.get("Mounts") or []
+                inspect_attrs = client.api.inspect_container(cid, size=True) or {}
+                writable_bytes = int(inspect_attrs.get("SizeRw", 0) or 0)
+                mounts = inspect_attrs.get("Mounts") or []
                 for m in mounts:
                     if m.get("Type") == "volume":
                         vname = m.get("Name")
@@ -228,6 +222,25 @@ class DockerMonitor:
                             volume_bytes += vol_sizes[vname]
             except (NotFound, APIError, DockerException) as exc:
                 logger.debug("inspect_container(size=True) failed for %s: %s", short_id, exc)
+
+            # inspect_attrs has State as a dict; list_attrs has State as a string
+            raw_state = inspect_attrs.get("State") if isinstance(inspect_attrs.get("State"), dict) else {}
+            list_state_str = list_attrs.get("State") if isinstance(list_attrs.get("State"), str) else None
+            status = (raw_state.get("Status") or list_state_str or container.status or "unknown").lower()
+            started_at_str = raw_state.get("StartedAt")
+            started_epoch = parse_docker_timestamp(started_at_str)
+            created_raw = inspect_attrs.get("Created") or list_attrs.get("Created")
+            created_epoch = (
+                int(created_raw)
+                if isinstance(created_raw, (int, float))
+                else parse_docker_timestamp(created_raw)
+            )
+            restart_count = int(inspect_attrs.get("RestartCount", 0) or 0)
+            image_name = (
+                (inspect_attrs.get("Config") or {}).get("Image")
+                or list_attrs.get("Image")
+                or "unknown"
+            )
 
             stats = None
             if status == "running":

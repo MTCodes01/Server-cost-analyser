@@ -1,11 +1,12 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import MagicMock
 
 from app import create_app
 from cost_calculator import BYTES_PER_GB, calculate_all_containers_cost, calculate_container_cost
-from database import get_connection, init_db, update_settings
-from monitor import extract_blkio_metrics, extract_cpu_metrics, extract_memory_metrics, extract_network_metrics
+from database import get_all_containers, get_connection, init_db, update_settings
+from monitor import DockerMonitor, extract_blkio_metrics, extract_cpu_metrics, extract_memory_metrics, extract_network_metrics
 
 
 class CostTrackerTests(unittest.TestCase):
@@ -248,6 +249,48 @@ class CostTrackerTests(unittest.TestCase):
         resp = client.post("/api/settings", json={"electricity_cost_per_kwh": 9.5})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["settings"]["electricity_cost_per_kwh"], 9.5)
+
+    def test_monitor_poll_once_handles_list_attrs_shape(self):
+        fake_container = MagicMock()
+        fake_container.id = "e1" * 32
+        fake_container.short_id = "e1e1e1e1e1e1"
+        fake_container.name = "my-app"
+        fake_container.status = "running"
+        # /containers/json returns State as a string and Created as an int
+        fake_container.attrs = {
+            "Id": "e1" * 32,
+            "Names": ["/my-app"],
+            "Image": "nginx:alpine",
+            "State": "running",
+            "Created": 1700000000,
+        }
+        fake_container.stats.return_value = {
+            "cpu_stats": {"cpu_usage": {"total_usage": 1_000_000_000}, "system_cpu_usage": 10_000_000_000, "online_cpus": 1},
+            "precpu_stats": {"cpu_usage": {"total_usage": 500_000_000}, "system_cpu_usage": 5_000_000_000},
+            "memory_stats": {"usage": 100_000_000, "limit": 1_000_000_000, "stats": {"inactive_file": 20_000_000}},
+            "networks": {"eth0": {"rx_bytes": 1000, "tx_bytes": 2000}},
+            "blkio_stats": {"io_service_bytes_recursive": []},
+        }
+
+        fake_client = MagicMock()
+        fake_client.containers.list.return_value = [fake_container]
+        fake_client.df.return_value = {"Volumes": []}
+        fake_client.api.inspect_container.return_value = {
+            "State": {"Status": "running", "StartedAt": "2026-12-30T10:00:00.000000Z"},
+            "RestartCount": 1,
+            "SizeRw": 4096,
+            "Config": {"Image": "nginx:alpine"},
+            "Mounts": [],
+        }
+
+        mon = DockerMonitor(db_path=self.db_path)
+        mon._client = fake_client
+        polled = mon.poll_once()
+        self.assertEqual(polled, 1)
+        containers = get_all_containers(self.db_path)
+        self.assertEqual(len(containers), 1)
+        self.assertEqual(containers[0]["name"], "my-app")
+        self.assertEqual(containers[0]["restart_count"], 1)
 
 
 if __name__ == "__main__":
