@@ -274,14 +274,18 @@ class CostTrackerTests(unittest.TestCase):
 
         fake_client = MagicMock()
         fake_client.containers.list.return_value = [fake_container]
+        fake_client.api.containers.return_value = [{"Id": "e1" * 32, "SizeRw": 4096}]
         fake_client.df.return_value = {"Volumes": []}
-        fake_client.api.inspect_container.return_value = {
-            "State": {"Status": "running", "StartedAt": "2026-12-30T10:00:00.000000Z"},
-            "RestartCount": 1,
-            "SizeRw": 4096,
-            "Config": {"Image": "nginx:alpine"},
-            "Mounts": [],
-        }
+
+        def _inspect(cid):
+            return {
+                "State": {"Status": "running", "StartedAt": "2026-12-30T10:00:00.000000Z"},
+                "RestartCount": 1,
+                "Config": {"Image": "nginx:alpine"},
+                "Mounts": [],
+            }
+
+        fake_client.api.inspect_container.side_effect = _inspect
 
         mon = DockerMonitor(db_path=self.db_path)
         mon._client = fake_client

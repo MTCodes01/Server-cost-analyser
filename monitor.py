@@ -202,26 +202,36 @@ class DockerMonitor:
 
         vol_sizes = self._refresh_volume_sizes(client, now_mono)
 
+        # Fetch container writable-layer sizes (SizeRw) in one call
+        size_rw_map: Dict[str, int] = {}
+        try:
+            for item in client.api.containers(all=True, size=True) or []:
+                if isinstance(item, dict) and item.get("Id"):
+                    size_rw_map[item["Id"]] = int(item.get("SizeRw", 0) or 0)
+        except Exception as exc:
+            logger.debug("api.containers(all=True, size=True) failed: %s", exc)
+
         def _collect_container_data(container: Any) -> Dict[str, Any]:
             cid = container.id
             short_id = container.short_id
             name = (container.name or short_id).lstrip("/")
             list_attrs = container.attrs or {}
 
-            writable_bytes = 0
+            writable_bytes = size_rw_map.get(cid, 0)
             volume_bytes = 0
             inspect_attrs: Dict[str, Any] = {}
             try:
-                inspect_attrs = client.api.inspect_container(cid, size=True) or {}
-                writable_bytes = int(inspect_attrs.get("SizeRw", 0) or 0)
+                inspect_attrs = client.api.inspect_container(cid) or {}
+                if not writable_bytes:
+                    writable_bytes = int(inspect_attrs.get("SizeRw", 0) or 0)
                 mounts = inspect_attrs.get("Mounts") or []
                 for m in mounts:
                     if m.get("Type") == "volume":
                         vname = m.get("Name")
                         if vname and vname in vol_sizes:
                             volume_bytes += vol_sizes[vname]
-            except (NotFound, APIError, DockerException) as exc:
-                logger.debug("inspect_container(size=True) failed for %s: %s", short_id, exc)
+            except Exception as exc:
+                logger.debug("inspect_container failed for %s: %s", short_id, exc)
 
             # inspect_attrs has State as a dict; list_attrs has State as a string
             raw_state = inspect_attrs.get("State") if isinstance(inspect_attrs.get("State"), dict) else {}
