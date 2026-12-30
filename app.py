@@ -1,12 +1,36 @@
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, redirect, render_template, request, url_for
 
-from config import DB_PATH, DEFAULT_SETTINGS, HOST, PORT, SETTING_LABELS
+from api_v1 import api_v1, build_openapi_spec, generate_api_key
+from auth import (
+    authenticate_admin,
+    check_login_rate_limit,
+    get_client_ip,
+    get_csrf_token,
+    is_authenticated_session,
+    login_admin_session,
+    login_required,
+    logout_admin_session,
+    record_auth_attempt,
+    sync_admin_credentials,
+    validate_csrf_token,
+)
+from config import (
+    COOKIE_SECURE,
+    DB_PATH,
+    DEFAULT_SETTINGS,
+    HOST,
+    MAX_CONTENT_LENGTH,
+    PORT,
+    SECRET_KEY,
+    SESSION_TIMEOUT,
+    SETTING_LABELS,
+)
 from cost_calculator import (
     SECONDS_PER_MONTH,
     calculate_all_containers_cost,
@@ -15,7 +39,11 @@ from cost_calculator import (
     calculate_group_containers_cost,
 )
 from database import (
+    create_api_key_record,
+    delete_api_key_record,
     get_all_containers,
+    get_api_logs,
+    get_api_overview_stats,
     get_container,
     get_container_events,
     get_container_metrics,
@@ -23,7 +51,11 @@ from database import (
     get_latest_metrics_map,
     get_settings,
     init_db,
+    list_api_keys,
     reset_settings,
+    set_api_key_active,
+    update_api_key_hash,
+    update_container_mapping,
     update_settings,
 )
 from monitor import DockerMonitor
@@ -50,27 +82,109 @@ def _downsample_metrics(rows: List[Dict[str, Any]], max_points: int = 360) -> Li
     return sampled
 
 
-def create_app(db_path: str = DB_PATH, start_monitor: bool = True) -> Flask:
+def create_app(
+    db_path: str = DB_PATH,
+    start_monitor: bool = True,
+    admin_username: str | None = None,
+    admin_password: str | None = None,
+) -> Flask:
     app = Flask(__name__)
     app.config["DB_PATH"] = db_path
+    app.config["SECRET_KEY"] = SECRET_KEY
+    app.config["SESSION_TIMEOUT"] = SESSION_TIMEOUT
+    app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["SESSION_COOKIE_SECURE"] = COOKIE_SECURE
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(seconds=SESSION_TIMEOUT)
+
     init_db(db_path)
+    sync_admin_credentials(db_path=db_path, username=admin_username, password=admin_password)
+
+    app.register_blueprint(api_v1)
 
     monitor = DockerMonitor(db_path=db_path)
     app.monitor = monitor  # type: ignore[attr-defined]
     if start_monitor:
         monitor.start()
 
+    @app.context_processor
+    def inject_security_context():
+        return {"csrf_token": get_csrf_token() if is_authenticated_session() else ""}
+
+    @app.before_request
+    def enforce_csrf_on_admin_mutations():
+        if request.path.startswith("/api/v1/") or request.path in ("/login",):
+            return None
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            if not is_authenticated_session():
+                return jsonify({"error": "Authentication required"}), 401
+            if not validate_csrf_token():
+                return jsonify({"error": "Invalid or missing CSRF token"}), 403
+        return None
+
+    @app.after_request
+    def add_security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
+
+    # -------------------- Auth Routes --------------------
+
+    @app.route("/login", methods=["GET", "POST"])
+    def page_login():
+        if is_authenticated_session():
+            return redirect(url_for("page_dashboard"))
+
+        if request.method == "GET":
+            return render_template("login.html", error=None)
+
+        ip = get_client_ip()
+        allowed, retry_after = check_login_rate_limit(ip, db_path=db_path)
+        if not allowed:
+            if request.is_json:
+                return jsonify({"error": f"Too many failed login attempts. Try again in {retry_after}s."}), 429
+            return render_template("login.html", error=f"Too many failed attempts. Try again in {retry_after} seconds."), 429
+
+        payload = request.get_json(silent=True) or request.form
+        username = (payload.get("username") or "").strip()
+        password = payload.get("password") or ""
+
+        if authenticate_admin(username, password, db_path=db_path):
+            record_auth_attempt(ip, True, db_path=db_path)
+            login_admin_session(username)
+            if request.is_json:
+                return jsonify({"success": True, "redirect": "/"})
+            return redirect(url_for("page_dashboard"))
+
+        record_auth_attempt(ip, False, db_path=db_path)
+        if request.is_json:
+            return jsonify({"error": "Invalid username or password."}), 401
+        return render_template("login.html", error="Invalid username or password."), 401
+
+    @app.route("/logout", methods=["POST"])
+    @login_required
+    def page_logout():
+        logout_admin_session()
+        if request.is_json:
+            return jsonify({"success": True, "redirect": "/login"})
+        return redirect(url_for("page_login"))
+
     # -------------------- HTML Pages --------------------
 
     @app.route("/")
+    @login_required
     def page_dashboard():
         return render_template("dashboard.html", active_page="dashboard")
 
     @app.route("/calculator")
+    @login_required
     def page_calculator():
         return render_template("calculator.html", active_page="calculator")
 
     @app.route("/container/<container_id>")
+    @login_required
     def page_container_details(container_id: str):
         container = get_container(container_id, db_path=db_path)
         if not container:
@@ -78,22 +192,42 @@ def create_app(db_path: str = DB_PATH, start_monitor: bool = True) -> Flask:
         return render_template("container.html", active_page="dashboard", container=container)
 
     @app.route("/settings")
+    @login_required
     def page_settings():
         return render_template("settings.html", active_page="settings")
+
+    @app.route("/api-management")
+    @login_required
+    def page_api_management():
+        return render_template("api_management.html", active_page="api_management")
+
+    @app.route("/api-docs")
+    @login_required
+    def page_api_docs():
+        return render_template("api_docs.html", active_page="api_docs")
+
+    @app.route("/api/v1/openapi.json")
+    @login_required
+    def api_v1_openapi_spec():
+        return jsonify(build_openapi_spec())
 
     # -------------------- JSON APIs --------------------
 
     @app.route("/api/health")
     def api_health():
+        if not is_authenticated_session():
+            return jsonify({"status": "ok"})
         hb = get_latest_heartbeat(db_path=db_path)
         return jsonify({"status": "ok", "heartbeat": hb})
 
     @app.route("/api/containers")
+    @login_required
     def api_containers():
         containers = get_all_containers(db_path=db_path)
         return jsonify({"containers": containers})
 
     @app.route("/api/dashboard")
+    @login_required
     def api_dashboard():
         now_ts = int(time.time())
         now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
@@ -162,6 +296,7 @@ def create_app(db_path: str = DB_PATH, start_monitor: bool = True) -> Flask:
         )
 
     @app.route("/api/calculate")
+    @login_required
     def api_calculate():
         raw_ids = request.args.get("container_ids", "").strip()
         single_id = request.args.get("container_id", "").strip()
@@ -206,6 +341,7 @@ def create_app(db_path: str = DB_PATH, start_monitor: bool = True) -> Flask:
         })
 
     @app.route("/api/container/<container_id>/details")
+    @login_required
     def api_container_details(container_id: str):
         container = get_container(container_id, db_path=db_path)
         if not container:
@@ -274,6 +410,7 @@ def create_app(db_path: str = DB_PATH, start_monitor: bool = True) -> Flask:
         )
 
     @app.route("/api/settings", methods=["GET", "POST"])
+    @login_required
     def api_settings():
         if request.method == "GET":
             return jsonify(
@@ -302,9 +439,107 @@ def create_app(db_path: str = DB_PATH, start_monitor: bool = True) -> Flask:
         return jsonify({"settings": updated, "message": "Settings saved"})
 
     @app.route("/api/settings/reset", methods=["POST"])
+    @login_required
     def api_settings_reset():
         updated = reset_settings(db_path=db_path)
         return jsonify({"settings": updated, "message": "Settings reset to defaults"})
+
+    # -------------------- Admin API Management Routes --------------------
+
+    @app.route("/api/admin/api-overview")
+    @login_required
+    def api_admin_overview():
+        return jsonify(get_api_overview_stats(db_path=db_path))
+
+    @app.route("/api/admin/api-keys", methods=["GET", "POST"])
+    @login_required
+    def api_admin_keys():
+        if request.method == "GET":
+            return jsonify({"keys": list_api_keys(db_path=db_path)})
+
+        payload = request.get_json(silent=True) or {}
+        name = (payload.get("name") or "").strip()
+        if not name:
+            return jsonify({"error": "API key name is required"}), 400
+
+        description = payload.get("description")
+        permissions = (payload.get("permissions") or "read").strip()
+        customer_scope = payload.get("customer_scope")
+        try:
+            rate_limit = max(1, min(10000, int(payload.get("rate_limit_per_min", 60))))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid rate_limit_per_min"}), 400
+
+        expires_at = None
+        exp_days = payload.get("expires_in_days")
+        if exp_days not in (None, "", 0, "0"):
+            try:
+                days = int(exp_days)
+                if days > 0:
+                    expires_at = int(time.time()) + days * 86400
+            except (TypeError, ValueError):
+                return jsonify({"error": "Invalid expires_in_days"}), 400
+
+        raw_key, key_id, key_hash = generate_api_key()
+        record = create_api_key_record(
+            key_id=key_id,
+            key_hash=key_hash,
+            name=name,
+            description=description,
+            permissions=permissions,
+            customer_scope=customer_scope,
+            rate_limit_per_min=rate_limit,
+            expires_at=expires_at,
+            db_path=db_path,
+        )
+        # Raw key is returned ONCE here and never stored or exposed again
+        return jsonify({"key": record, "raw_key": raw_key}), 201
+
+    @app.route("/api/admin/api-keys/<key_id>/toggle", methods=["POST"])
+    @login_required
+    def api_admin_key_toggle(key_id: str):
+        payload = request.get_json(silent=True) or {}
+        is_active = bool(payload.get("is_active", True))
+        if not set_api_key_active(key_id, is_active, db_path=db_path):
+            return jsonify({"error": "API key not found"}), 404
+        return jsonify({"success": True, "key_id": key_id, "is_active": is_active})
+
+    @app.route("/api/admin/api-keys/<key_id>/regenerate", methods=["POST"])
+    @login_required
+    def api_admin_key_regenerate(key_id: str):
+        raw_key, _, new_hash = generate_api_key()
+        if not update_api_key_hash(key_id, new_hash, db_path=db_path):
+            return jsonify({"error": "API key not found"}), 404
+        return jsonify({"success": True, "key_id": key_id, "raw_key": raw_key})
+
+    @app.route("/api/admin/api-keys/<key_id>", methods=["DELETE"])
+    @login_required
+    def api_admin_key_delete(key_id: str):
+        if not delete_api_key_record(key_id, db_path=db_path):
+            return jsonify({"error": "API key not found"}), 404
+        return jsonify({"success": True, "key_id": key_id})
+
+    @app.route("/api/admin/api-logs")
+    @login_required
+    def api_admin_logs():
+        limit = min(500, max(1, int(request.args.get("limit", 100))))
+        return jsonify({"logs": get_api_logs(limit=limit, db_path=db_path)})
+
+    @app.route("/api/admin/containers/<container_id>/mapping", methods=["POST"])
+    @login_required
+    def api_admin_container_mapping(container_id: str):
+        payload = request.get_json(silent=True) or {}
+        updated = update_container_mapping(
+            container_id=container_id,
+            customer_id=payload.get("customer_id"),
+            hosting_account_id=payload.get("hosting_account_id"),
+            application_name=payload.get("application_name"),
+            service_identifier=payload.get("service_identifier"),
+            db_path=db_path,
+        )
+        if not updated:
+            return jsonify({"error": "Container not found"}), 404
+        return jsonify({"success": True, "container": updated})
 
     return app
 

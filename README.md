@@ -1,32 +1,62 @@
 # Docker Container Cost Tracker
 
-A lightweight, self-hosted web application that monitors Docker containers on your Debian server and calculates how much each container costs to host over any selected date range.
+A lightweight, self-hosted web application that monitors Docker containers on your Debian server, calculates time-weighted hosting expenses, and provides a secure, read-only `/api/v1` REST API for integrating with an external hosting platform.
 
 ## Stack
 
-- **Backend**: Python + Flask
+- **Backend**: Python + Flask + `bcrypt`
 - **Docker Integration**: Docker SDK for Python (read-only socket mount)
 - **Database**: SQLite (WAL mode, single background monitor thread)
-- **Frontend**: Vanilla HTML, CSS, JavaScript + Chart.js
+- **Frontend**: Vanilla HTML, CSS, JavaScript + Chart.js + Swagger UI
 - **Deployment**: Docker Compose
 
 ## Quick Start on Debian
+
+1. Copy `.env.example` to `.env` and set strong credentials:
+
+```bash
+cp .env.example .env
+```
+
+Generate a `SECRET_KEY`:
+
+```bash
+python3 -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Edit `.env` to set `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `SECRET_KEY`, and (if behind HTTPS) `COOKIE_SECURE=true`.
+
+2. Start the stack:
 
 ```bash
 docker compose up -d --build
 ```
 
-Open `http://<your-server-ip>:5050` in your browser.
+Open `http://<your-server-ip>:5050` and sign in with your administrator credentials.
 
-### Security Notes
+### Updating Administrator Credentials
 
-- The Docker socket is mounted **read-only** (`/var/run/docker.sock:/var/run/docker.sock:ro`).
-- The monitor only calls read-only Docker APIs (`list`, `inspect`, `stats`, `df`) and never modifies, stops, or restarts any container.
-- The Docker socket is never exposed over the network.
+Update `ADMIN_PASSWORD` (and/or `ADMIN_USERNAME`) in `.env` and restart the container:
 
-## Features
+```bash
+docker compose up -d
+```
 
-- **Date Range Cost Calculator**: Select any container (including stopped or deleted containers) and any date/time range (Last 24h, Last 7d, Last 30d, This month, Last month, or Custom) to get exact runtime, CPU, RAM, network, storage, electricity allocation, infrastructure overhead, and total hosting expense in ₹.
-- **Dashboard**: Total/running containers, MTD server expense, estimated monthly expense, most/least expensive containers, and a clickable container table.
-- **Container Details**: Historical CPU, RAM, Network, Storage, and Hosting Expense charts, lifetime hosting cost, and restart/lifecycle event log.
-- **Reliability**: Handles counter resets, container restarts, container deletions (retaining all historical metrics), server reboots, and monitoring gaps without assuming missing metrics are zero.
+On startup, `sync_admin_credentials` hashes the new password with `bcrypt` and updates SQLite without touching historical metrics. You can also sync manually inside the container:
+
+```bash
+docker compose exec cost-tracker python auth.py sync-admin
+```
+
+## External REST API (`/api/v1`)
+
+1. Sign in as administrator and open **API Management** (`/api-management`).
+2. Click **Generate Key** (optionally set expiration, per-minute rate limit, or a `customer_scope` to restrict the key to a single customer).
+3. Copy the key immediately — only its SHA-256 hash is stored and the raw key is never shown again.
+4. Browse interactive OpenAPI/Swagger documentation at `/api-docs` (`/api/v1/openapi.json`).
+
+### Security Model
+
+- Docker socket is mounted **read-only** (`/var/run/docker.sock:/var/run/docker.sock:ro`) and never exposed publicly.
+- Admin sessions use `bcrypt` password hashes, `HttpOnly` + `SameSite=Lax` cookies (and `Secure` when `COOKIE_SECURE=true`), CSRF tokens, session fixation prevention, and IP-based login rate limiting.
+- External `/api/v1/*` endpoints are strictly **read-only** (`GET` only), authenticated via `Authorization: Bearer <API_KEY>`, rate-limited per key, logged without secrets, and protected against IDOR via customer scoping.

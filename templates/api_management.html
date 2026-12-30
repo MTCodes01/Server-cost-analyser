@@ -1,0 +1,159 @@
+{% extends "base.html" %}
+{% block title %}API Management — Docker Cost Tracker{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">External API Management</h1>
+        <p class="page-subtitle">Manage read-only API keys, customer container mappings, and access logs for your hosting platform</p>
+    </div>
+    <a href="/api-docs" class="btn btn-secondary">View Interactive API Docs</a>
+</div>
+
+<div class="cards-grid">
+    <div class="card">
+        <div class="card-label">API Status</div>
+        <div class="card-value" id="api-stat-status" style="color:var(--green);">-</div>
+        <div class="card-sub" id="api-stat-keys">0 active keys</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Total Requests</div>
+        <div class="card-value" id="api-stat-total">-</div>
+        <div class="card-sub">All recorded /api/v1 calls</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Successful Requests</div>
+        <div class="card-value" id="api-stat-ok">-</div>
+        <div class="card-sub">HTTP 2xx / 3xx</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Failed Requests</div>
+        <div class="card-value" id="api-stat-fail">-</div>
+        <div class="card-sub">HTTP 4xx / 5xx</div>
+    </div>
+    <div class="card">
+        <div class="card-label">Last 24 Hours</div>
+        <div class="card-value" id="api-stat-24h">-</div>
+        <div class="card-sub" id="api-stat-top">Top: -</div>
+    </div>
+</div>
+
+<div id="new-key-banner" class="notice hidden" style="border-color:var(--green); background:rgba(34,197,94,0.12);">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <div>
+            <strong>Copy your API key now — it will never be shown again:</strong>
+            <div class="mono" id="new-key-value" style="font-size:14px; margin-top:4px; word-break:break-all;"></div>
+        </div>
+        <button type="button" class="btn" id="copy-new-key">Copy Key</button>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header">
+        <h2 class="panel-title">Create API Key</h2>
+        <span class="muted">Keys are hashed with SHA-256 and strictly read-only</span>
+    </div>
+    <form id="create-key-form" class="controls-row" style="margin-bottom:0;">
+        <div class="form-group">
+            <label for="key-name">Key Name *</label>
+            <input type="text" id="key-name" placeholder="Hosting Platform Prod" required>
+        </div>
+        <div class="form-group">
+            <label for="key-desc">Description</label>
+            <input type="text" id="key-desc" placeholder="Main billing integration">
+        </div>
+        <div class="form-group">
+            <label for="key-scope">Customer Scope (Optional)</label>
+            <input type="text" id="key-scope" placeholder="Leave blank for platform-wide">
+        </div>
+        <div class="form-group" style="min-width:120px;">
+            <label for="key-rate">Rate Limit / min</label>
+            <input type="number" id="key-rate" value="60" min="1" max="10000" required>
+        </div>
+        <div class="form-group" style="min-width:120px;">
+            <label for="key-exp">Expires (days, 0=never)</label>
+            <input type="number" id="key-exp" value="0" min="0" max="3650">
+        </div>
+        <div class="form-group" style="min-width:auto;">
+            <button type="submit" class="btn">Generate Key</button>
+        </div>
+    </form>
+</div>
+
+<div class="panel">
+    <div class="panel-header">
+        <h2 class="panel-title">API Keys</h2>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Key ID &amp; Name</th>
+                    <th>Scope</th>
+                    <th>Rate Limit</th>
+                    <th>Status</th>
+                    <th>Created</th>
+                    <th>Last Used</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody id="api-keys-tbody">
+                <tr><td colspan="7" class="muted">Loading API keys...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header">
+        <h2 class="panel-title">Container Customer Mapping</h2>
+        <span class="muted">Associate containers with Customer IDs without affecting historical metrics</span>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Container</th>
+                    <th>Customer ID</th>
+                    <th>Hosting Account ID</th>
+                    <th>Application Name</th>
+                    <th>Service ID</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody id="mapping-tbody">
+                <tr><td colspan="6" class="muted">Loading containers...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header">
+        <h2 class="panel-title">Recent API Access Logs</h2>
+        <button type="button" class="btn btn-secondary" id="refresh-logs-btn" style="padding:5px 12px; font-size:12px;">Refresh</button>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Timestamp</th>
+                    <th>Key ID</th>
+                    <th>Method</th>
+                    <th>Endpoint</th>
+                    <th>Status</th>
+                    <th>Latency</th>
+                    <th>IP Address</th>
+                </tr>
+            </thead>
+            <tbody id="api-logs-tbody">
+                <tr><td colspan="7" class="muted">Loading logs...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/api_management.js') }}"></script>
+{% endblock %}

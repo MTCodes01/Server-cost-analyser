@@ -236,10 +236,28 @@ class CostTrackerTests(unittest.TestCase):
         self._insert_metric("f1" * 32, 1_700_000_000, cpu_total_ns=0)
         self._insert_metric("f1" * 32, 1_700_000_060, cpu_total_ns=60 * 1_000_000_000)
 
-        app = create_app(db_path=self.db_path, start_monitor=False)
+        app = create_app(
+            db_path=self.db_path,
+            start_monitor=False,
+            admin_username="admin",
+            admin_password="test-password-123",
+        )
         client = app.test_client()
 
-        for path in ("/", "/calculator", "/settings", "/container/" + "f1" * 32):
+        # Unauthenticated requests must be rejected
+        self.assertEqual(client.get("/").status_code, 302)
+        self.assertEqual(client.get("/api/dashboard").status_code, 401)
+        self.assertEqual(client.get("/api/health").get_json(), {"status": "ok"})
+
+        # Login with wrong password fails
+        bad_login = client.post("/login", json={"username": "admin", "password": "wrong"})
+        self.assertEqual(bad_login.status_code, 401)
+
+        # Login with valid password succeeds
+        ok_login = client.post("/login", json={"username": "admin", "password": "test-password-123"})
+        self.assertEqual(ok_login.status_code, 200)
+
+        for path in ("/", "/calculator", "/settings", "/api-management", "/api-docs", "/container/" + "f1" * 32):
             resp = client.get(path)
             self.assertEqual(resp.status_code, 200, f"GET {path} failed")
 
@@ -261,9 +279,144 @@ class CostTrackerTests(unittest.TestCase):
         self.assertEqual(grp_data["container_count"], 2)
         self.assertEqual(len(grp_data["per_container"]), 2)
 
-        resp = client.post("/api/settings", json={"electricity_cost_per_kwh": 9.5})
+        # Mutating admin route without CSRF token must return 403
+        no_csrf = client.post("/api/settings", json={"electricity_cost_per_kwh": 9.5})
+        self.assertEqual(no_csrf.status_code, 403)
+
+        # Fetch CSRF token from session and perform valid mutation
+        with client.session_transaction() as sess:
+            csrf = sess["csrf_token"]
+        resp = client.post(
+            "/api/settings",
+            json={"electricity_cost_per_kwh": 9.5},
+            headers={"X-CSRF-Token": csrf},
+        )
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["settings"]["electricity_cost_per_kwh"], 9.5)
+
+    def test_login_rate_limiting_and_logout(self):
+        app = create_app(
+            db_path=self.db_path,
+            start_monitor=False,
+            admin_username="admin",
+            admin_password="secret-password",
+        )
+        client = app.test_client()
+
+        for _ in range(5):
+            r = client.post("/login", json={"username": "admin", "password": "bad"})
+            self.assertEqual(r.status_code, 401)
+
+        # 6th attempt should be rate-limited (429)
+        r6 = client.post("/login", json={"username": "admin", "password": "secret-password"})
+        self.assertEqual(r6.status_code, 429)
+
+    def test_external_api_v1_auth_idor_rate_limit_and_endpoints(self):
+        cid_a = "a1" * 32
+        cid_b = "b2" * 32
+        self._insert_container(cid_a, "cust-a-web")
+        self._insert_container(cid_b, "cust-b-web")
+        base_ts = 1_700_000_000
+        for i in range(3):
+            ts = base_ts + i * 60
+            self._insert_metric(cid_a, ts, cpu_total_ns=i * 30 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+            self._insert_metric(cid_b, ts, cpu_total_ns=i * 30 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+
+        app = create_app(
+            db_path=self.db_path,
+            start_monitor=False,
+            admin_username="admin",
+            admin_password="secret-password",
+        )
+        admin_client = app.test_client()
+        self.assertEqual(admin_client.post("/login", json={"username": "admin", "password": "secret-password"}).status_code, 200)
+        with admin_client.session_transaction() as sess:
+            csrf = sess["csrf_token"]
+
+        # Map containers to different customers
+        self.assertEqual(
+            admin_client.post(
+                f"/api/admin/containers/{cid_a}/mapping",
+                json={"customer_id": "cust_A", "application_name": "site-a", "service_identifier": "web"},
+                headers={"X-CSRF-Token": csrf},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            admin_client.post(
+                f"/api/admin/containers/{cid_b}/mapping",
+                json={"customer_id": "cust_B", "application_name": "site-b", "service_identifier": "web"},
+                headers={"X-CSRF-Token": csrf},
+            ).status_code,
+            200,
+        )
+
+        # Create a platform-wide key and a customer_A-scoped key
+        k_plat = admin_client.post(
+            "/api/admin/api-keys",
+            json={"name": "Platform", "rate_limit_per_min": 50},
+            headers={"X-CSRF-Token": csrf},
+        ).get_json()
+        plat_token = k_plat["raw_key"]
+
+        k_cust_a = admin_client.post(
+            "/api/admin/api-keys",
+            json={"name": "CustA", "customer_scope": "cust_A", "rate_limit_per_min": 3},
+            headers={"X-CSRF-Token": csrf},
+        ).get_json()
+        cust_a_token = k_cust_a["raw_key"]
+
+        api_client = app.test_client()
+        # Missing / invalid bearer rejected
+        self.assertEqual(api_client.get("/api/v1/server/overview").status_code, 401)
+        self.assertEqual(api_client.get("/api/v1/server/overview", headers={"Authorization": "Bearer bad"}).status_code, 401)
+
+        # Read-only enforcement
+        self.assertEqual(
+            api_client.post("/api/v1/containers", headers={"Authorization": f"Bearer {plat_token}"}).status_code,
+            405,
+        )
+
+        # Platform key can access server overview, containers, usage, cost, multi-cost, customer overview & cost
+        plat_hdr = {"Authorization": f"Bearer {plat_token}"}
+        self.assertEqual(api_client.get("/api/v1/server/overview", headers=plat_hdr).status_code, 200)
+        self.assertEqual(len(api_client.get("/api/v1/containers", headers=plat_hdr).get_json()["data"]["containers"]), 2)
+        self.assertEqual(api_client.get(f"/api/v1/containers/{cid_a}", headers=plat_hdr).status_code, 200)
+        self.assertEqual(api_client.get(f"/api/v1/containers/{cid_a}/usage?start_date={base_ts}&end_date={base_ts + 120}&interval=1m", headers=plat_hdr).status_code, 200)
+
+        cost_resp = api_client.get(f"/api/v1/containers/{cid_a}/cost?start_date={base_ts}&end_date={base_ts + 120}", headers=plat_hdr)
+        self.assertEqual(cost_resp.status_code, 200)
+        self.assertEqual(cost_resp.get_json()["data"]["cost"]["currency"], "INR")
+
+        multi_resp = api_client.get(f"/api/v1/costs?container_ids={cid_a},{cid_b}&start_date={base_ts}&end_date={base_ts + 120}", headers=plat_hdr)
+        self.assertEqual(multi_resp.status_code, 200)
+        self.assertEqual(multi_resp.get_json()["data"]["combined"]["container_count"], 2)
+
+        self.assertEqual(api_client.get("/api/v1/customers/cust_A/overview", headers=plat_hdr).status_code, 200)
+        self.assertEqual(api_client.get(f"/api/v1/customers/cust_A/cost?start_date={base_ts}&end_date={base_ts + 120}", headers=plat_hdr).status_code, 200)
+
+        # IDOR protection: cust_A key cannot access cust_B container, cust_B endpoint, or host overview
+        cust_hdr = {"Authorization": f"Bearer {cust_a_token}"}
+        self.assertEqual(api_client.get("/api/v1/server/overview", headers=cust_hdr).status_code, 403)
+        self.assertEqual(api_client.get(f"/api/v1/containers/{cid_b}", headers=cust_hdr).status_code, 403)
+        self.assertEqual(api_client.get("/api/v1/customers/cust_B/overview", headers=cust_hdr).status_code, 403)
+        # 4th call within 60s hits rate limit (limit=3)
+        self.assertEqual(api_client.get(f"/api/v1/containers/{cid_a}", headers=cust_hdr).status_code, 429)
+
+        # Disable key -> 403
+        admin_client.post(
+            f"/api/admin/api-keys/{k_plat['key']['key_id']}/toggle",
+            json={"is_active": False},
+            headers={"X-CSRF-Token": csrf},
+        )
+        self.assertEqual(api_client.get("/api/v1/server/overview", headers=plat_hdr).status_code, 403)
+
+        # Verify logs recorded without exposing raw token
+        logs = admin_client.get("/api/admin/api-logs").get_json()["logs"]
+        self.assertGreater(len(logs), 0)
+        for log_entry in logs:
+            self.assertNotIn(plat_token, str(log_entry))
+            self.assertNotIn(cust_a_token, str(log_entry))
 
     def test_monitor_poll_once_handles_list_attrs_shape(self):
         fake_container = MagicMock()

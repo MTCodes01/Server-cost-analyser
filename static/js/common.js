@@ -1,3 +1,28 @@
+function getCsrfToken() {
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    return meta ? meta.getAttribute("content") : "";
+}
+
+// Automatically attach CSRF token to same-origin mutating fetch() calls and handle 401 redirects
+const _origFetch = window.fetch.bind(window);
+window.fetch = async function (resource, init = {}) {
+    const method = (init.method || "GET").toUpperCase();
+    const urlStr = typeof resource === "string" ? resource : (resource.url || "");
+    const isSameOrigin = !urlStr.startsWith("http://") && !urlStr.startsWith("https://");
+    if (isSameOrigin && method !== "GET" && method !== "HEAD") {
+        const headers = new Headers(init.headers || {});
+        if (!headers.has("X-CSRF-Token")) {
+            headers.set("X-CSRF-Token", getCsrfToken());
+        }
+        init = { ...init, headers };
+    }
+    const resp = await _origFetch(resource, init);
+    if (resp.status === 401 && isSameOrigin && !urlStr.startsWith("/api/v1/") && !urlStr.startsWith("/login")) {
+        window.location.href = "/login";
+    }
+    return resp;
+};
+
 function formatINR(val) {
     const num = Number(val || 0);
     return "₹" + num.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });

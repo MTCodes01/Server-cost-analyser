@@ -104,8 +104,74 @@ def init_db(db_path: str = DB_PATH) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_heartbeats_ts
                 ON monitor_heartbeats (timestamp);
+
+            CREATE TABLE IF NOT EXISTS admin_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS auth_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip_address TEXT NOT NULL,
+                timestamp INTEGER NOT NULL,
+                success INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_auth_attempts_ip_ts
+                ON auth_attempts (ip_address, timestamp);
+
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key_id TEXT UNIQUE NOT NULL,
+                key_hash TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL,
+                description TEXT,
+                permissions TEXT NOT NULL DEFAULT 'read',
+                customer_scope TEXT,
+                rate_limit_per_min INTEGER NOT NULL DEFAULT 60,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                expires_at INTEGER,
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys (key_hash);
+
+            CREATE TABLE IF NOT EXISTS api_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                key_id TEXT,
+                method TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                response_time_ms REAL NOT NULL,
+                ip_address TEXT,
+                error_message TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_api_logs_ts ON api_logs (timestamp);
+            CREATE INDEX IF NOT EXISTS idx_api_logs_key ON api_logs (key_id, timestamp);
             """
         )
+
+        # Safe non-destructive column migrations on existing containers table
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(containers)").fetchall()
+        }
+        for col_name, col_type in (
+            ("customer_id", "TEXT"),
+            ("hosting_account_id", "TEXT"),
+            ("application_name", "TEXT"),
+            ("service_identifier", "TEXT"),
+        ):
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE containers ADD COLUMN {col_name} {col_type};")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_containers_customer ON containers (customer_id);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_containers_app ON containers (application_name);")
 
         now = int(time.time())
         for key, default_val in DEFAULT_SETTINGS.items():
@@ -274,3 +340,229 @@ def get_latest_heartbeat(db_path: str = DB_PATH) -> Optional[Dict[str, Any]]:
             "SELECT * FROM monitor_heartbeats ORDER BY timestamp DESC LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
+
+
+# -------------------- Customer Mapping Helpers --------------------
+
+def update_container_mapping(
+    container_id: str,
+    customer_id: Optional[str],
+    hosting_account_id: Optional[str],
+    application_name: Optional[str],
+    service_identifier: Optional[str],
+    db_path: str = DB_PATH,
+) -> Optional[Dict[str, Any]]:
+    """Associate or unassociate a container with customer/application metadata without touching metrics."""
+    container = get_container(container_id, db_path=db_path)
+    if not container:
+        return None
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE containers
+            SET customer_id = ?, hosting_account_id = ?, application_name = ?, service_identifier = ?
+            WHERE id = ?
+            """,
+            (
+                customer_id.strip() if customer_id and customer_id.strip() else None,
+                hosting_account_id.strip() if hosting_account_id and hosting_account_id.strip() else None,
+                application_name.strip() if application_name and application_name.strip() else None,
+                service_identifier.strip() if service_identifier and service_identifier.strip() else None,
+                container["id"],
+            ),
+        )
+    return get_container(container["id"], db_path=db_path)
+
+
+def get_containers_by_customer(customer_id: str, db_path: str = DB_PATH) -> List[Dict[str, Any]]:
+    """Return all containers mapped to a specific customer_id."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM containers WHERE customer_id = ? ORDER BY name ASC",
+            (customer_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# -------------------- API Key Helpers --------------------
+
+def create_api_key_record(
+    key_id: str,
+    key_hash: str,
+    name: str,
+    description: Optional[str] = None,
+    permissions: str = "read",
+    customer_scope: Optional[str] = None,
+    rate_limit_per_min: int = 60,
+    expires_at: Optional[int] = None,
+    db_path: str = DB_PATH,
+) -> Dict[str, Any]:
+    now = int(time.time())
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO api_keys (
+                key_id, key_hash, name, description, permissions,
+                customer_scope, rate_limit_per_min, is_active, expires_at, created_at, last_used_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)
+            """,
+            (
+                key_id,
+                key_hash,
+                name.strip(),
+                description.strip() if description else None,
+                permissions,
+                customer_scope.strip() if customer_scope and customer_scope.strip() else None,
+                int(rate_limit_per_min),
+                expires_at,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT id, key_id, name, description, permissions, customer_scope, rate_limit_per_min, is_active, expires_at, created_at, last_used_at FROM api_keys WHERE key_id = ?",
+            (key_id,),
+        ).fetchone()
+        return dict(row)
+
+
+def list_api_keys(db_path: str = DB_PATH) -> List[Dict[str, Any]]:
+    """Return all API keys (metadata only, never key_hash)."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, key_id, name, description, permissions, customer_scope,
+                   rate_limit_per_min, is_active, expires_at, created_at, last_used_at
+            FROM api_keys
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_api_key_by_hash(key_hash: str, db_path: str = DB_PATH) -> Optional[Dict[str, Any]]:
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM api_keys WHERE key_hash = ?",
+            (key_hash,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_api_key_by_key_id(key_id: str, db_path: str = DB_PATH) -> Optional[Dict[str, Any]]:
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT id, key_id, name, description, permissions, customer_scope, rate_limit_per_min, is_active, expires_at, created_at, last_used_at FROM api_keys WHERE key_id = ?",
+            (key_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def set_api_key_active(key_id: str, is_active: bool, db_path: str = DB_PATH) -> bool:
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE api_keys SET is_active = ? WHERE key_id = ?",
+            (1 if is_active else 0, key_id),
+        )
+        return cur.rowcount > 0
+
+
+def update_api_key_hash(key_id: str, new_key_hash: str, db_path: str = DB_PATH) -> bool:
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            "UPDATE api_keys SET key_hash = ?, is_active = 1 WHERE key_id = ?",
+            (new_key_hash, key_id),
+        )
+        return cur.rowcount > 0
+
+
+def delete_api_key_record(key_id: str, db_path: str = DB_PATH) -> bool:
+    with get_connection(db_path) as conn:
+        cur = conn.execute("DELETE FROM api_keys WHERE key_id = ?", (key_id,))
+        return cur.rowcount > 0
+
+
+def touch_api_key_last_used(key_id: str, db_path: str = DB_PATH) -> None:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE api_keys SET last_used_at = ? WHERE key_id = ?",
+            (int(time.time()), key_id),
+        )
+
+
+# -------------------- API Access Logs --------------------
+
+def insert_api_log(
+    key_id: Optional[str],
+    method: str,
+    endpoint: str,
+    status_code: int,
+    response_time_ms: float,
+    ip_address: Optional[str],
+    error_message: Optional[str] = None,
+    db_path: str = DB_PATH,
+) -> None:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO api_logs (timestamp, key_id, method, endpoint, status_code, response_time_ms, ip_address, error_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(time.time()),
+                key_id,
+                method,
+                endpoint[:255],
+                int(status_code),
+                round(float(response_time_ms), 2),
+                ip_address[:64] if ip_address else None,
+                error_message[:255] if error_message else None,
+            ),
+        )
+
+
+def get_api_logs(limit: int = 100, db_path: str = DB_PATH) -> List[Dict[str, Any]]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM api_logs ORDER BY timestamp DESC, id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_api_overview_stats(db_path: str = DB_PATH) -> Dict[str, Any]:
+    now = int(time.time())
+    day_ago = now - 86400
+    with get_connection(db_path) as conn:
+        totals = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_requests,
+                SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END) AS successful_requests,
+                SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS failed_requests,
+                SUM(CASE WHEN timestamp >= ? THEN 1 ELSE 0 END) AS requests_24h
+            FROM api_logs
+            """,
+            (day_ago,),
+        ).fetchone()
+        top_endpoints = conn.execute(
+            """
+            SELECT endpoint, COUNT(*) AS hits
+            FROM api_logs
+            GROUP BY endpoint
+            ORDER BY hits DESC
+            LIMIT 5
+            """
+        ).fetchall()
+        active_keys = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM api_keys WHERE is_active = 1"
+        ).fetchone()
+
+    return {
+        "api_status": "online",
+        "active_keys": int(active_keys["cnt"] or 0),
+        "total_requests": int(totals["total_requests"] or 0),
+        "successful_requests": int(totals["successful_requests"] or 0),
+        "failed_requests": int(totals["failed_requests"] or 0),
+        "requests_24h": int(totals["requests_24h"] or 0),
+        "top_endpoints": [dict(r) for r in top_endpoints],
+    }

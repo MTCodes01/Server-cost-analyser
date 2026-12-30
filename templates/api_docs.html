@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+{% block title %}API Documentation — Docker Cost Tracker{% endblock %}
+
+{% block head_extra %}
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css">
+<style>
+    .swagger-wrap {
+        background: #ffffff;
+        border-radius: var(--radius);
+        padding: 12px;
+        color: #111827;
+    }
+    pre.code-block {
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 14px;
+        overflow-x: auto;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #e2e8f0;
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h1 class="page-title">External API Documentation (v1)</h1>
+        <p class="page-subtitle">Read-only REST API for integrating your hosting platform · OpenAPI spec at <code class="mono">/api/v1/openapi.json</code></p>
+    </div>
+    <a href="/api-management" class="btn">Manage API Keys</a>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2 class="panel-title">Authentication &amp; Rate Limits</h2></div>
+    <p style="margin-bottom:10px;">
+        All <code>/api/v1/*</code> endpoints require a Bearer API key generated in <strong>API Management</strong>:
+    </p>
+    <pre class="code-block">Authorization: Bearer dct_xxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyy</pre>
+    <p class="muted" style="margin-top:10px;">
+        Every response includes <code>X-RateLimit-Limit</code> and <code>X-RateLimit-Remaining</code> headers. Exceeding your key's per-minute limit returns HTTP <code>429</code> with a <code>Retry-After</code> header.
+    </p>
+</div>
+
+<div class="charts-grid">
+    <div class="panel">
+        <div class="panel-header"><h2 class="panel-title">Python Integration Example</h2></div>
+        <pre class="code-block">import requests
+
+API_BASE = "https://docker-monitor.example.com/api/v1"
+HEADERS = {"Authorization": "Bearer YOUR_API_KEY"}
+
+resp = requests.get(
+    f"{API_BASE}/customers/cust_123/cost",
+    headers=HEADERS,
+    params={
+        "start_date": "2026-12-01T00:00:00Z",
+        "end_date": "2026-12-31T23:59:59Z",
+        "breakdown": "true",
+    },
+    timeout=15,
+)
+resp.raise_for_status()
+print(resp.json()["data"]["cost"]["total"])</pre>
+    </div>
+    <div class="panel">
+        <div class="panel-header"><h2 class="panel-title">JavaScript (Node / Fetch) Example</h2></div>
+        <pre class="code-block">const API_BASE = "https://docker-monitor.example.com/api/v1";
+const API_KEY = process.env.DOCKER_MONITOR_API_KEY;
+
+const url = new URL(`${API_BASE}/containers/CONTAINER_ID/cost`);
+url.searchParams.set("start_date", "2026-12-01T00:00:00Z");
+url.searchParams.set("end_date", "2026-12-31T23:59:59Z");
+
+const res = await fetch(url, {
+  headers: { Authorization: `Bearer ${API_KEY}` },
+});
+const { success, data, error } = await res.json();
+if (!success) throw new Error(error.message);
+console.log(data.cost);</pre>
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-header"><h2 class="panel-title">Interactive OpenAPI / Swagger Reference</h2></div>
+    <div class="swagger-wrap">
+        <div id="swagger-ui"></div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+    SwaggerUIBundle({
+        url: "/api/v1/openapi.json",
+        dom_id: "#swagger-ui",
+        deepLinking: true,
+        presets: [SwaggerUIBundle.presets.apis]
+    });
+});
+</script>
+{% endblock %}
