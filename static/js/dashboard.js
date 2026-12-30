@@ -1,3 +1,76 @@
+let cachedContainers = [];
+let sortKey = null;
+let sortDir = "asc";
+
+const NUMERIC_SORT_KEYS = new Set(["cpu_percent", "memory_gb", "estimated_monthly_cost"]);
+
+function sortContainers(list) {
+    if (!sortKey) return list;
+    const isNum = NUMERIC_SORT_KEYS.has(sortKey);
+    return [...list].sort((a, b) => {
+        const va = a[sortKey];
+        const vb = b[sortKey];
+
+        // Keep null/missing values (e.g. stopped containers' CPU/RAM) at the bottom
+        const aNull = va === null || va === undefined;
+        const bNull = vb === null || vb === undefined;
+        if (aNull && bNull) return a.name.localeCompare(b.name);
+        if (aNull) return 1;
+        if (bNull) return -1;
+
+        let cmp = 0;
+        if (isNum) {
+            cmp = Number(va) - Number(vb);
+        } else {
+            cmp = String(va).localeCompare(String(vb), undefined, { sensitivity: "base" });
+        }
+        if (cmp === 0) {
+            return a.name.localeCompare(b.name);
+        }
+        return sortDir === "asc" ? cmp : -cmp;
+    });
+}
+
+function updateSortHeaders() {
+    document.querySelectorAll("th.sortable").forEach(th => {
+        const key = th.dataset.sort;
+        const indicator = th.querySelector(".sort-indicator");
+        if (key === sortKey) {
+            th.classList.add("active-sort");
+            if (indicator) indicator.textContent = sortDir === "asc" ? "▲" : "▼";
+        } else {
+            th.classList.remove("active-sort");
+            if (indicator) indicator.textContent = "↕";
+        }
+    });
+}
+
+function renderContainersTable() {
+    const tbody = document.getElementById("containers-tbody");
+    if (!cachedContainers || cachedContainers.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" class="muted">No Docker containers discovered yet. Waiting for first poll...</td></tr>`;
+        return;
+    }
+
+    const sorted = sortContainers(cachedContainers);
+    tbody.innerHTML = sorted.map(c => {
+        const cpu = c.cpu_percent !== null ? `${formatNum(c.cpu_percent, 1)}%` : "-";
+        const ram = c.memory_gb !== null ? `${formatNum(c.memory_gb, 3)} GB` : "-";
+        return `
+            <tr class="clickable-row" onclick="window.location='/container/${encodeURIComponent(c.id)}'">
+                <td>
+                    <strong>${escapeHtml(c.name)}</strong>
+                    <div class="muted mono" style="font-size:11px;">${escapeHtml(c.short_id)} · ${escapeHtml(c.image || "")}</div>
+                </td>
+                <td>${statusBadge(c.status)}</td>
+                <td>${cpu}</td>
+                <td>${ram}</td>
+                <td><strong>${formatINR(c.estimated_monthly_cost)}</strong></td>
+            </tr>
+        `;
+    }).join("");
+}
+
 async function loadDashboard() {
     try {
         const res = await fetch("/api/dashboard");
@@ -24,34 +97,28 @@ async function loadDashboard() {
             document.getElementById("stat-least-name").textContent = "No active containers";
         }
 
-        const tbody = document.getElementById("containers-tbody");
-        if (!data.containers || data.containers.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="5" class="muted">No Docker containers discovered yet. Waiting for first poll...</td></tr>`;
-            return;
-        }
-
-        tbody.innerHTML = data.containers.map(c => {
-            const cpu = c.cpu_percent !== null ? `${formatNum(c.cpu_percent, 1)}%` : "-";
-            const ram = c.memory_gb !== null ? `${formatNum(c.memory_gb, 3)} GB` : "-";
-            return `
-                <tr class="clickable-row" onclick="window.location='/container/${encodeURIComponent(c.id)}'">
-                    <td>
-                        <strong>${escapeHtml(c.name)}</strong>
-                        <div class="muted mono" style="font-size:11px;">${escapeHtml(c.short_id)} · ${escapeHtml(c.image || "")}</div>
-                    </td>
-                    <td>${statusBadge(c.status)}</td>
-                    <td>${cpu}</td>
-                    <td>${ram}</td>
-                    <td><strong>${formatINR(c.estimated_monthly_cost)}</strong></td>
-                </tr>
-            `;
-        }).join("");
+        cachedContainers = data.containers || [];
+        renderContainersTable();
     } catch (err) {
         console.error("Failed to load dashboard:", err);
     }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+    document.querySelectorAll("th.sortable").forEach(th => {
+        th.addEventListener("click", () => {
+            const key = th.dataset.sort;
+            if (sortKey === key) {
+                sortDir = sortDir === "asc" ? "desc" : "asc";
+            } else {
+                sortKey = key;
+                sortDir = NUMERIC_SORT_KEYS.has(key) ? "desc" : "asc";
+            }
+            updateSortHeaders();
+            renderContainersTable();
+        });
+    });
+
     loadDashboard();
     setInterval(loadDashboard, 30000);
 });

@@ -224,6 +224,30 @@ th {
     font-weight: 600;
 }
 
+th.sortable {
+    cursor: pointer;
+    user-select: none;
+    transition: color 0.12s;
+}
+
+th.sortable:hover {
+    color: var(--text);
+}
+
+th.sortable.active-sort {
+    color: var(--accent);
+}
+
+.sort-indicator {
+    margin-left: 4px;
+    font-size: 11px;
+    opacity: 0.5;
+}
+
+th.sortable.active-sort .sort-indicator {
+    opacity: 1;
+}
+
 tr.clickable-row {
     cursor: pointer;
     transition: background 0.12s;
