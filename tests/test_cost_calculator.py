@@ -587,6 +587,30 @@ class CostTrackerTests(unittest.TestCase):
         self.assertAlmostEqual(rollup_res["storage_gb_months"], raw_res["storage_gb_months"], places=5)
         self.assertAlmostEqual(rollup_res["total_expense"], raw_res["total_expense"], places=2)
 
+    def test_one_shot_stats_cpu_fallback_delta(self):
+        # With one_shot=True, Docker returns precpu_stats with 0s; extract_cpu_metrics
+        # must use prev_cpu_ns and (now_ts - prev_ts) instead of lifetime CPU average.
+        one_shot_stats = {
+            "cpu_stats": {
+                "cpu_usage": {"total_usage": 15_000_000_000},
+                "system_cpu_usage": 100_000_000_000,
+                "online_cpus": 2,
+            },
+            "precpu_stats": {
+                "cpu_usage": {"total_usage": 0},
+                "system_cpu_usage": 0,
+            },
+        }
+        # 15s - 12s = 3s CPU over 30s wall time = 10.0% of 1 core
+        cpu_pct, cpu_ns = extract_cpu_metrics(
+            one_shot_stats,
+            prev_cpu_ns=12_000_000_000,
+            prev_ts=1_700_000_000,
+            now_ts=1_700_000_030,
+        )
+        self.assertAlmostEqual(cpu_pct, 10.0, places=2)
+        self.assertEqual(cpu_ns, 15_000_000_000)
+
     def test_monitor_poll_once_handles_list_attrs_shape(self):
         fake_container = MagicMock()
         fake_container.id = "e1" * 32

@@ -74,6 +74,8 @@ def extract_cpu_metrics(
         pre_total is not None
         and sys_usage is not None
         and pre_sys_usage is not None
+        and int(pre_total) > 0
+        and int(pre_sys_usage) > 0
         and int(sys_usage) > int(pre_sys_usage)
         and total_usage >= int(pre_total)
     ):
@@ -154,6 +156,8 @@ class DockerMonitor:
         self._last_size_at: float = 0.0
         self._last_metric_cache: Dict[str, Dict[str, Any]] = {}
         self._last_prune_at: float = 0.0
+        self._inspect_cache: Dict[str, Dict[str, Any]] = {}
+        self._last_inspect_refresh: float = 0.0
 
     def _get_client(self) -> docker.DockerClient:
         if self._client is None:
@@ -225,6 +229,9 @@ class DockerMonitor:
 
         vol_sizes = self._refresh_volume_sizes(client, now_mono)
         size_rw_map = self._refresh_size_rw(client, now_mono)
+        refresh_all_inspect = (now_mono - self._last_inspect_refresh) >= 300.0
+        if refresh_all_inspect:
+            self._last_inspect_refresh = now_mono
 
         def _collect_container_data(container: Any) -> Dict[str, Any]:
             cid = container.id
@@ -235,25 +242,31 @@ class DockerMonitor:
 
             writable_bytes = size_rw_map.get(cid, 0)
             volume_bytes = 0
-            inspect_attrs: Dict[str, Any] = {}
-            # Only inspect running containers (or when list state is unknown); skip stopped containers to reduce dockerd load
+            cached_insp = self._inspect_cache.get(cid)
+            inspect_attrs: Dict[str, Any] = cached_insp or {}
+
+            # Beszel-style optimization: only inspect when new, status changed, or every 5 minutes
             if list_state_str in (None, "running", "restarting"):
-                try:
-                    inspect_attrs = client.api.inspect_container(cid) or {}
-                    if not writable_bytes:
-                        writable_bytes = int(inspect_attrs.get("SizeRw", 0) or 0)
-                    mounts = inspect_attrs.get("Mounts") or []
-                    for m in mounts:
-                        if m.get("Type") == "volume":
-                            vname = m.get("Name")
-                            if vname and vname in vol_sizes:
-                                volume_bytes += vol_sizes[vname]
-                except Exception as exc:
-                    logger.debug("inspect_container failed for %s: %s", short_id, exc)
+                if cached_insp is None or refresh_all_inspect or (
+                    isinstance(cached_insp.get("State"), dict)
+                    and cached_insp["State"].get("Status") != list_state_str
+                ):
+                    try:
+                        inspect_attrs = client.api.inspect_container(cid) or {}
+                        self._inspect_cache[cid] = inspect_attrs
+                    except Exception as exc:
+                        logger.debug("inspect_container failed for %s: %s", short_id, exc)
+
+                if not writable_bytes:
+                    writable_bytes = int(inspect_attrs.get("SizeRw", 0) or 0)
+                for m in inspect_attrs.get("Mounts") or []:
+                    if m.get("Type") == "volume":
+                        vname = m.get("Name")
+                        if vname and vname in vol_sizes:
+                            volume_bytes += vol_sizes[vname]
 
             # inspect_attrs has State as a dict; list_attrs has State as a string
             raw_state = inspect_attrs.get("State") if isinstance(inspect_attrs.get("State"), dict) else {}
-            list_state_str = list_attrs.get("State") if isinstance(list_attrs.get("State"), str) else None
             status = (raw_state.get("Status") or list_state_str or container.status or "unknown").lower()
             started_at_str = raw_state.get("StartedAt")
             started_epoch = parse_docker_timestamp(started_at_str)
@@ -273,9 +286,13 @@ class DockerMonitor:
             stats = None
             if status == "running":
                 try:
-                    stats = container.stats(stream=False)
-                except (NotFound, APIError, DockerException) as exc:
-                    logger.debug("stats() failed for %s: %s", short_id, exc)
+                    # Beszel-style non-blocking snapshot: stream=False & one_shot=True (no 1s dockerd wait)
+                    stats = client.api.stats(cid, stream=False, one_shot=True)
+                except Exception:
+                    try:
+                        stats = container.stats(stream=False)
+                    except (NotFound, APIError, DockerException) as exc:
+                        logger.debug("stats() failed for %s: %s", short_id, exc)
 
             return {
                 "cid": cid,
