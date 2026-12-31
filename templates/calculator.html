@@ -22,6 +22,10 @@
     <div class="container-picker">
         <div class="container-picker-bar">
             <input type="text" id="calc-filter" placeholder="Filter containers by name (e.g. ceal-calender)..." autocomplete="off">
+            <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-muted); cursor:pointer;">
+                <input type="checkbox" id="calc-group-by-name" checked style="accent-color:var(--accent);">
+                Include redeployed history
+            </label>
             <button type="button" class="btn btn-secondary" id="calc-select-visible">Select Visible</button>
             <button type="button" class="btn btn-secondary" id="calc-clear-selection">Clear</button>
             <span class="muted" id="calc-selected-count" style="font-size:12px;">0 selected</span>

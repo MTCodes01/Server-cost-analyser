@@ -418,6 +418,74 @@ class CostTrackerTests(unittest.TestCase):
             self.assertNotIn(plat_token, str(log_entry))
             self.assertNotIn(cust_a_token, str(log_entry))
 
+    def test_redeployed_container_sequential_union_runtime_and_coverage(self):
+        old_id = "11" * 32
+        new_id = "22" * 32
+        self._insert_container(old_id, "web-app", status="deleted", deleted_at=1_700_001_800)
+        self._insert_container(new_id, "web-app", status="running")
+
+        base_ts = 1_700_000_000
+        # Old container ran 0..1800s (0.5h), new container ran 1800..3600s (0.5h)
+        for i in range(31):
+            self._insert_metric(old_id, base_ts + i * 60, cpu_total_ns=i * 60 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+        for i in range(31):
+            self._insert_metric(new_id, base_ts + 1800 + i * 60, cpu_total_ns=i * 60 * 1_000_000_000, memory_bytes=int(BYTES_PER_GB))
+
+        grp = calculate_group_containers_cost([old_id, new_id], base_ts, base_ts + 3600, db_path=self.db_path)
+        self.assertAlmostEqual(grp["runtime_hours"], 1.0, places=3)
+        self.assertAlmostEqual(grp["data_coverage_percent"], 100.0, places=1)
+        self.assertAlmostEqual(grp["avg_ram_gb"], 1.0, places=3)
+
+    def test_redeployed_container_inherits_customer_mapping(self):
+        old_id = "33" * 32
+        self._insert_container(old_id, "redeploy-svc", status="deleted", deleted_at=1_700_000_500)
+        with get_connection(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE containers
+                SET customer_id = 'cust_redeploy', hosting_account_id = 'acct_1',
+                    application_name = 'portal', service_identifier = 'web'
+                WHERE id = ?
+                """,
+                (old_id,),
+            )
+
+        new_id = "44" * 32
+        fake_c = MagicMock()
+        fake_c.id = new_id
+        fake_c.short_id = new_id[:12]
+        fake_c.name = "redeploy-svc"
+        fake_c.status = "running"
+        fake_c.attrs = {"Id": new_id, "Names": ["/redeploy-svc"], "Image": "nginx:alpine", "State": "running", "Created": 1700000600}
+        fake_c.stats.return_value = {
+            "cpu_stats": {"cpu_usage": {"total_usage": 1_000_000_000}, "system_cpu_usage": 10_000_000_000, "online_cpus": 1},
+            "precpu_stats": {"cpu_usage": {"total_usage": 500_000_000}, "system_cpu_usage": 5_000_000_000},
+            "memory_stats": {"usage": 100_000_000, "limit": 1_000_000_000, "stats": {"inactive_file": 0}},
+            "networks": {},
+            "blkio_stats": {"io_service_bytes_recursive": []},
+        }
+
+        fake_client = MagicMock()
+        fake_client.containers.list.return_value = [fake_c]
+        fake_client.api.containers.return_value = [{"Id": new_id, "SizeRw": 1024}]
+        fake_client.df.return_value = {"Volumes": []}
+        fake_client.api.inspect_container.return_value = {
+            "State": {"Status": "running", "StartedAt": "2026-12-31T10:00:00Z"},
+            "RestartCount": 0,
+            "Config": {"Image": "nginx:alpine"},
+            "Mounts": [],
+        }
+
+        mon = DockerMonitor(db_path=self.db_path)
+        mon._client = fake_client
+        mon.poll_once()
+
+        all_c = {c["id"]: c for c in get_all_containers(self.db_path)}
+        self.assertEqual(all_c[new_id]["customer_id"], "cust_redeploy")
+        self.assertEqual(all_c[new_id]["hosting_account_id"], "acct_1")
+        self.assertEqual(all_c[new_id]["application_name"], "portal")
+        self.assertEqual(all_c[new_id]["service_identifier"], "web")
+
     def test_monitor_poll_once_handles_list_attrs_shape(self):
         fake_container = MagicMock()
         fake_container.id = "e1" * 32

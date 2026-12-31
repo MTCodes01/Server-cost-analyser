@@ -347,6 +347,24 @@ def calculate_container_cost(
     return c_res
 
 
+def _union_interval_seconds(intervals: List[tuple]) -> int:
+    """Merge overlapping (start, end) intervals and return total covered seconds."""
+    if not intervals:
+        return 0
+    sorted_iv = sorted(intervals)
+    total = 0
+    cur_start, cur_end = sorted_iv[0]
+    for s, e in sorted_iv[1:]:
+        if s <= cur_end:
+            if e > cur_end:
+                cur_end = e
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = s, e
+    total += cur_end - cur_start
+    return total
+
+
 def calculate_group_containers_cost(
     container_ids: List[str],
     start_ts: int,
@@ -356,6 +374,8 @@ def calculate_group_containers_cost(
     """
     Calculate aggregated cost & usage breakdown for a group of containers
     in [start_ts, end_ts] without double-counting shared server expenses.
+    Uses interval-union for wall-clock runtime and coverage so redeployed containers
+    (sequential old + new IDs) and concurrent containers both aggregate accurately.
     """
     unique_ids = list(dict.fromkeys(cid for cid in container_ids if cid))
     if not unique_ids:
@@ -366,7 +386,7 @@ def calculate_group_containers_cost(
     for cid in unique_ids:
         c_res = all_res["containers"].get(cid)
         if c_res is not None:
-            events = get_container_events(cid, start_ts=start_ts, end_ts=end_ts, db_path=db_path)
+            events = get_container_events(cid, start_ts=start_ts, end_ts=db_ts_end(end_ts), db_path=db_path) if False else get_container_events(cid, start_ts=start_ts, end_ts=end_ts, db_path=db_path)
             c_res["restart_events_in_range"] = sum(1 for e in events if e["event_type"] == "restarted")
             members.append(c_res)
 
@@ -379,13 +399,38 @@ def calculate_group_containers_cost(
         single["per_container"] = members
         return single
 
+    settings = get_settings(db_path)
+    poll_interval = float(settings.get("poll_interval_seconds", 30.0))
+    max_gap = max(120, int(poll_interval * GAP_MULTIPLIER))
+    metrics_by_cid = get_all_metrics_in_range(start_ts, end_ts, db_path)
+
+    monitored_intervals: List[tuple] = []
+    running_intervals: List[tuple] = []
+    for m in members:
+        samples = metrics_by_cid.get(m["container_id"], [])
+        for i in range(1, len(samples)):
+            t0 = int(samples[i - 1]["timestamp"])
+            t1 = int(samples[i]["timestamp"])
+            dt = t1 - t0
+            if 0 < dt <= max_gap:
+                monitored_intervals.append((t0, t1))
+                if samples[i].get("status") == "running":
+                    running_intervals.append((t0, t1))
+
+    union_monitored_s = _union_interval_seconds(monitored_intervals)
+    union_running_s = _union_interval_seconds(running_intervals)
+
     total_cpu_ch = sum(m["cpu_core_hours"] for m in members)
     total_container_runtime_h = sum(m["runtime_hours"] for m in members)
     total_ram_gbh = sum(m["ram_gb_hours"] for m in members)
 
-    # Use wall-clock active runtime (max across concurrent group members, bounded by monitored_hours)
-    # so that avg_ram_gb * runtime_hours == ram_gb_hours and (avg_cpu_percent / 100) * runtime_hours == cpu_core_hours.
-    wall_runtime_h = max((m["runtime_hours"] for m in members), default=0.0)
+    wall_runtime_h = union_running_s / SECONDS_PER_HOUR
+    union_monitored_h = union_monitored_s / SECONDS_PER_HOUR
+    coverage_pct = (
+        min(100.0, (union_monitored_s / float(end_ts - start_ts)) * 100.0)
+        if end_ts > start_ts
+        else 0.0
+    )
     avg_cpu_pct = (total_cpu_ch / wall_runtime_h * 100.0) if wall_runtime_h > 0 else 0.0
     avg_ram_gb = (total_ram_gbh / wall_runtime_h) if wall_runtime_h > 0 else 0.0
 
@@ -403,10 +448,10 @@ def calculate_group_containers_cost(
         "runtime_hours": round(wall_runtime_h, 3),
         "container_runtime_hours": round(total_container_runtime_h, 3),
         "requested_hours": round(max(0.0, (end_ts - start_ts) / SECONDS_PER_HOUR), 2),
-        "monitored_hours": round(max((m["monitored_hours"] for m in members), default=0.0), 3),
-        "gap_hours": round(max((m["gap_hours"] for m in members), default=0.0), 3),
-        "gap_count": sum(m["gap_count"] for m in members),
-        "data_coverage_percent": round(sum(m["data_coverage_percent"] for m in members) / len(members), 1),
+        "monitored_hours": round(union_monitored_h, 3),
+        "gap_hours": round(max(0.0, (end_ts - start_ts - union_monitored_s) / SECONDS_PER_HOUR) if end_ts > start_ts and union_monitored_s > 0 else 0.0, 3),
+        "gap_count": max(0, len(monitored_intervals) and sum(m["gap_count"] for m in members)),
+        "data_coverage_percent": round(coverage_pct, 1),
         "avg_cpu_percent": round(avg_cpu_pct, 2),
         "peak_cpu_percent": round(max((m["peak_cpu_percent"] for m in members), default=0.0), 2),
         "cpu_core_hours": round(total_cpu_ch, 4),
@@ -414,7 +459,7 @@ def calculate_group_containers_cost(
         "ram_gb_hours": round(total_ram_gbh, 4),
         "net_rx_gb": round(sum(m["net_rx_gb"] for m in members), 4),
         "net_tx_gb": round(sum(m["net_tx_gb"] for m in members), 4),
-        "storage_gb": round(sum(m["storage_gb"] for m in members), 4),
+        "storage_gb": round(sum(m["storage_gb"] for m in members) if len({m["name"] for m in members}) == len(members) else max((m["storage_gb"] for m in members), default=0.0), 4),
         "cpu_expense": round(cpu_expense, 2),
         "ram_expense": round(ram_expense, 2),
         "network_expense": round(network_expense, 2),

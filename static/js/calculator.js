@@ -2,6 +2,15 @@ let activePreset = "24h";
 let allContainers = [];
 const selectedIds = new Set();
 
+function isGroupByName() {
+    const el = document.getElementById("calc-group-by-name");
+    return el ? el.checked : true;
+}
+
+function getIdsForName(name) {
+    return allContainers.filter(c => c.name === name).map(c => c.id);
+}
+
 function applyPreset(preset) {
     activePreset = preset;
     document.querySelectorAll("#quick-filters button").forEach(btn => {
@@ -16,21 +25,52 @@ function applyPreset(preset) {
 
 function updateSelectedCount() {
     const el = document.getElementById("calc-selected-count");
-    if (el) el.textContent = `${selectedIds.size} selected`;
+    if (el) el.textContent = `${selectedIds.size} container ID(s) selected`;
 }
 
-function getFilteredContainers() {
+function getPickerEntries() {
     const query = (document.getElementById("calc-filter").value || "").trim().toLowerCase();
-    if (!query) return allContainers;
-    return allContainers.filter(c =>
-        (c.name || "").toLowerCase().includes(query) ||
-        (c.short_id || "").toLowerCase().includes(query)
-    );
+    const matches = query
+        ? allContainers.filter(c =>
+            (c.name || "").toLowerCase().includes(query) ||
+            (c.short_id || "").toLowerCase().includes(query)
+        )
+        : allContainers;
+
+    if (!isGroupByName()) {
+        return matches.map(c => ({
+            key: c.id,
+            name: c.name,
+            status: c.status,
+            ids: [c.id],
+            olderCount: 0,
+            title: `${c.name} (${c.short_id})`
+        }));
+    }
+
+    // Group all redeployed instances (running + deleted) under a single entry per container name
+    const byName = new Map();
+    matches.forEach(c => {
+        if (!byName.has(c.name)) {
+            byName.set(c.name, { primary: c, ids: [c.id] });
+        } else {
+            byName.get(c.name).ids.push(c.id);
+        }
+    });
+
+    return Array.from(byName.values()).map(entry => ({
+        key: entry.primary.name,
+        name: entry.primary.name,
+        status: entry.primary.status,
+        ids: entry.ids,
+        olderCount: entry.ids.length - 1,
+        title: `${entry.primary.name} (${entry.ids.length} instance(s))`
+    }));
 }
 
 function renderContainerPicker() {
     const listEl = document.getElementById("calc-container-list");
-    const filtered = getFilteredContainers();
+    const entries = getPickerEntries();
 
     if (allContainers.length === 0) {
         listEl.innerHTML = `<div class="muted" style="padding:8px;">No containers discovered yet.</div>`;
@@ -38,27 +78,35 @@ function renderContainerPicker() {
         return;
     }
 
-    if (filtered.length === 0) {
+    if (entries.length === 0) {
         listEl.innerHTML = `<div class="muted" style="padding:8px;">No containers match your filter.</div>`;
         updateSelectedCount();
         return;
     }
 
-    listEl.innerHTML = filtered.map(c => {
-        const checked = selectedIds.has(c.id) ? "checked" : "";
+    listEl.innerHTML = entries.map((entry, idx) => {
+        const allChecked = entry.ids.every(id => selectedIds.has(id));
+        const olderBadge = entry.olderCount > 0
+            ? `<span class="muted" style="font-size:11px;">+${entry.olderCount} older</span>`
+            : "";
         return `
-            <label class="picker-item" title="${escapeHtml(c.name)} (${escapeHtml(c.short_id)})">
-                <input type="checkbox" value="${escapeHtml(c.id)}" ${checked}>
-                <span class="picker-item-name">${escapeHtml(c.name)}</span>
-                ${statusBadge(c.status)}
+            <label class="picker-item" title="${escapeHtml(entry.title)}">
+                <input type="checkbox" data-entry-idx="${idx}" ${allChecked ? "checked" : ""}>
+                <span class="picker-item-name">${escapeHtml(entry.name)}</span>
+                ${olderBadge}
+                ${statusBadge(entry.status)}
             </label>
         `;
     }).join("");
 
     listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => {
         cb.addEventListener("change", () => {
-            if (cb.checked) selectedIds.add(cb.value);
-            else selectedIds.delete(cb.value);
+            const entry = entries[parseInt(cb.dataset.entryIdx, 10)];
+            if (!entry) return;
+            entry.ids.forEach(id => {
+                if (cb.checked) selectedIds.add(id);
+                else selectedIds.delete(id);
+            });
             updateSelectedCount();
         });
     });
@@ -72,10 +120,21 @@ async function loadContainersPicker() {
 
     const params = new URLSearchParams(window.location.search);
     const preselected = params.get("container_id");
-    if (preselected && allContainers.some(c => c.id === preselected)) {
-        selectedIds.add(preselected);
+    if (preselected) {
+        const match = allContainers.find(c => c.id === preselected);
+        if (match) {
+            if (isGroupByName()) {
+                getIdsForName(match.name).forEach(id => selectedIds.add(id));
+            } else {
+                selectedIds.add(match.id);
+            }
+        }
     } else if (allContainers.length > 0) {
-        selectedIds.add(allContainers[0].id);
+        if (isGroupByName()) {
+            getIdsForName(allContainers[0].name).forEach(id => selectedIds.add(id));
+        } else {
+            selectedIds.add(allContainers[0].id);
+        }
     }
 
     renderContainerPicker();
@@ -141,7 +200,7 @@ async function runCalculation() {
         document.getElementById("calc-result-meta").textContent =
             `Coverage: ${formatNum(r.data_coverage_percent, 1)}% (${r.monitored_hours}h monitored) · Samples/container: ${r.sample_count} · Restarts: ${r.restart_events_in_range ?? 0} · Resource share: ${formatNum(r.resource_share_percent, 2)}%`;
     } else {
-        document.getElementById("calc-result-title").textContent = `Group of ${containers.length} Containers`;
+        document.getElementById("calc-result-title").textContent = `Group of ${containers.length} Container Instances`;
         document.getElementById("calc-result-meta").textContent =
             `Coverage: ${formatNum(r.data_coverage_percent, 1)}% (${r.monitored_hours}h of ${r.requested_hours}h) · Container-hrs: ${formatNum(r.container_runtime_hours, 2)}h · Samples/container: ${r.sample_count} · Resource share: ${formatNum(r.resource_share_percent, 2)}%`;
     }
@@ -211,9 +270,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     await loadContainersPicker();
 
     document.getElementById("calc-filter").addEventListener("input", renderContainerPicker);
+    document.getElementById("calc-group-by-name").addEventListener("change", renderContainerPicker);
 
     document.getElementById("calc-select-visible").addEventListener("click", () => {
-        getFilteredContainers().forEach(c => selectedIds.add(c.id));
+        getPickerEntries().forEach(entry => entry.ids.forEach(id => selectedIds.add(id)));
         renderContainerPicker();
     });
 

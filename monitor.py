@@ -327,11 +327,28 @@ class DockerMonitor:
 
                 prev = existing_map.get(cid)
                 if prev is None:
+                    # Inherit customer/app mapping from the most recent container with the same name (redeploy continuity)
+                    prev_by_name = conn.execute(
+                        """
+                        SELECT customer_id, hosting_account_id, application_name, service_identifier
+                        FROM containers
+                        WHERE name = ? AND (
+                            customer_id IS NOT NULL OR hosting_account_id IS NOT NULL
+                            OR application_name IS NOT NULL OR service_identifier IS NOT NULL
+                        )
+                        ORDER BY last_seen DESC
+                        LIMIT 1
+                        """,
+                        (name,),
+                    ).fetchone()
+                    inherited = dict(prev_by_name) if prev_by_name else {}
+
                     conn.execute(
                         """
                         INSERT INTO containers
-                        (id, short_id, name, image, status, created_at, started_at, restart_count, first_seen, last_seen, deleted_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                        (id, short_id, name, image, status, created_at, started_at, restart_count, first_seen, last_seen, deleted_at,
+                         customer_id, hosting_account_id, application_name, service_identifier)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                         """,
                         (
                             cid,
@@ -344,14 +361,21 @@ class DockerMonitor:
                             restart_count,
                             now_ts,
                             now_ts,
+                            inherited.get("customer_id"),
+                            inherited.get("hosting_account_id"),
+                            inherited.get("application_name"),
+                            inherited.get("service_identifier"),
                         ),
                     )
+                    detail_msg = f"Container '{name}' discovered ({status})"
+                    if inherited.get("customer_id"):
+                        detail_msg += f" · inherited customer '{inherited['customer_id']}'"
                     conn.execute(
                         """
                         INSERT INTO container_events (container_id, timestamp, event_type, details)
                         VALUES (?, ?, 'created', ?)
                         """,
-                        (cid, now_ts, f"Container '{name}' discovered ({status})"),
+                        (cid, now_ts, detail_msg),
                     )
                 else:
                     # Detect restarts & status transitions
