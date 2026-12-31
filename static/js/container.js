@@ -9,6 +9,7 @@ function makeLineChart(canvasId, label, labels, datasets) {
         type: "line",
         data: { labels, datasets },
         options: {
+            animation: false,
             responsive: true,
             maintainAspectRatio: false,
             interaction: { mode: "index", intersect: false },
@@ -49,6 +50,7 @@ function makeBarChart(canvasId, labels, values) {
             }]
         },
         options: {
+            animation: false,
             responsive: true,
             maintainAspectRatio: false,
             plugins: {

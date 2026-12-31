@@ -152,6 +152,8 @@ class DockerMonitor:
         self._last_df_at: float = 0.0
         self._size_rw_cache: Dict[str, int] = {}
         self._last_size_at: float = 0.0
+        self._last_metric_cache: Dict[str, Dict[str, Any]] = {}
+        self._last_prune_at: float = 0.0
 
     def _get_client(self) -> docker.DockerClient:
         if self._client is None:
@@ -311,22 +313,25 @@ class DockerMonitor:
             ).fetchall()
             existing_map = {r["id"]: dict(r) for r in existing_rows}
 
-            # Load last metric per container for fallback CPU calc & counter reset detection
-            last_metric_rows = conn.execute(
-                """
-                SELECT m.container_id, m.timestamp, m.cpu_total_ns, m.net_rx_bytes, m.net_tx_bytes
-                FROM metrics m
-                INNER JOIN (
-                    SELECT container_id, MAX(timestamp) AS max_ts
-                    FROM metrics
-                    GROUP BY container_id
-                ) latest
-                ON m.container_id = latest.container_id AND m.timestamp = latest.max_ts
-                """
-            ).fetchall()
-            last_metric_map = {r["container_id"]: dict(r) for r in last_metric_rows}
+            # Use in-memory last-metric cache (populated once from DB) to avoid scanning metrics every poll
+            if not self._last_metric_cache:
+                last_metric_rows = conn.execute(
+                    """
+                    SELECT m.container_id, m.timestamp, m.cpu_total_ns, m.net_rx_bytes, m.net_tx_bytes
+                    FROM metrics m
+                    INNER JOIN (
+                        SELECT MAX(id) AS max_id
+                        FROM metrics
+                        GROUP BY container_id
+                    ) latest ON m.id = latest.max_id
+                    """
+                ).fetchall()
+                self._last_metric_cache = {r["container_id"]: dict(r) for r in last_metric_rows}
+            last_metric_map = self._last_metric_cache
 
             live_ids = {item["cid"] for item in collected}
+            metrics_batch: List[tuple] = []
+            events_batch: List[tuple] = []
 
             for item in collected:
                 cid = item["cid"]
@@ -493,23 +498,11 @@ class DockerMonitor:
                         # Detect counter reset
                         if prev_m and prev_m.get("cpu_total_ns") is not None and cpu_total_ns is not None:
                             if cpu_total_ns < int(prev_m["cpu_total_ns"]):
-                                conn.execute(
-                                    """
-                                    INSERT INTO container_events (container_id, timestamp, event_type, details)
-                                    VALUES (?, ?, 'counter_reset', 'Cumulative CPU counter reset detected')
-                                    """,
-                                    (cid, now_ts),
+                                events_batch.append(
+                                    (cid, now_ts, "counter_reset", "Cumulative CPU counter reset detected")
                                 )
 
-                conn.execute(
-                    """
-                    INSERT INTO metrics (
-                        container_id, timestamp, status, started_at, restart_count,
-                        cpu_percent, cpu_total_ns, memory_bytes, memory_limit_bytes,
-                        net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
-                        storage_bytes, writable_bytes, volume_bytes, uptime_seconds
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                metrics_batch.append(
                     (
                         cid,
                         now_ts,
@@ -528,24 +521,57 @@ class DockerMonitor:
                         writable_bytes,
                         volume_bytes,
                         uptime_seconds,
-                    ),
+                    )
                 )
+                last_metric_map[cid] = {
+                    "container_id": cid,
+                    "timestamp": now_ts,
+                    "cpu_total_ns": cpu_total_ns,
+                    "net_rx_bytes": net_rx,
+                    "net_tx_bytes": net_tx,
+                }
                 polled_count += 1
 
+            if metrics_batch:
+                conn.executemany(
+                    """
+                    INSERT INTO metrics (
+                        container_id, timestamp, status, started_at, restart_count,
+                        cpu_percent, cpu_total_ns, memory_bytes, memory_limit_bytes,
+                        net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
+                        storage_bytes, writable_bytes, volume_bytes, uptime_seconds
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    metrics_batch,
+                )
+            if events_batch:
+                conn.executemany(
+                    """
+                    INSERT INTO container_events (container_id, timestamp, event_type, details)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    events_batch,
+                )
+
             # Mark containers that disappeared as deleted (never delete historical metrics!)
+            deleted_events: List[tuple] = []
             for cid, prev in existing_map.items():
                 if cid not in seen_ids and prev["deleted_at"] is None:
                     conn.execute(
                         "UPDATE containers SET status = 'deleted', deleted_at = ? WHERE id = ?",
                         (now_ts, cid),
                     )
-                    conn.execute(
-                        """
-                        INSERT INTO container_events (container_id, timestamp, event_type, details)
-                        VALUES (?, ?, 'deleted', 'Container no longer present on Docker host; historical data retained')
-                        """,
-                        (cid, now_ts),
+                    deleted_events.append(
+                        (cid, now_ts, "deleted", "Container no longer present on Docker host; historical data retained")
                     )
+            if deleted_events:
+                conn.executemany(
+                    """
+                    INSERT INTO container_events (container_id, timestamp, event_type, details)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    deleted_events,
+                )
 
             conn.execute(
                 """
@@ -554,6 +580,12 @@ class DockerMonitor:
                 """,
                 (now_ts, polled_count),
             )
+
+            # Periodically prune operational logs (heartbeats > 7d, API logs > 30d) without touching metrics
+            if now_mono - self._last_prune_at >= 3600.0:
+                conn.execute("DELETE FROM monitor_heartbeats WHERE timestamp < ?", (now_ts - 7 * 86400,))
+                conn.execute("DELETE FROM api_logs WHERE timestamp < ?", (now_ts - 30 * 86400,))
+                self._last_prune_at = now_mono
 
         return polled_count
 

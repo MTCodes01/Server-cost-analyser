@@ -348,6 +348,47 @@ def get_container_metrics(
         return [dict(r) for r in rows]
 
 
+def get_container_metrics_sampled(
+    container_id: str,
+    start_ts: int,
+    end_ts: int,
+    max_points: int = 300,
+    db_path: str = DB_PATH,
+) -> List[tuple]:
+    """
+    Return at most max_points downsampled metric tuples for charting without
+    allocating thousands of intermediate dicts in RAM.
+    Tuple layout:
+      0: timestamp, 1: status, 2: started_at, 3: cpu_percent,
+      4: memory_bytes, 5: net_rx_bytes, 6: net_tx_bytes, 7: storage_bytes
+    """
+    with get_connection(db_path) as conn:
+        conn.row_factory = None
+        total = conn.execute(
+            "SELECT COUNT(*) FROM metrics WHERE container_id = ? AND timestamp >= ? AND timestamp <= ?",
+            (container_id, int(start_ts), int(end_ts)),
+        ).fetchone()[0]
+        if total == 0:
+            return []
+        stride = max(1, total // max_points)
+        rows = conn.execute(
+            """
+            SELECT timestamp, status, started_at, cpu_percent,
+                   memory_bytes, net_rx_bytes, net_tx_bytes, storage_bytes
+            FROM metrics
+            WHERE container_id = ? AND timestamp >= ? AND timestamp <= ?
+            ORDER BY timestamp ASC
+            """,
+            (container_id, int(start_ts), int(end_ts)),
+        ).fetchall()
+        if stride <= 1:
+            return rows
+        sampled = rows[::stride]
+        if sampled[-1][0] != rows[-1][0]:
+            sampled.append(rows[-1])
+        return sampled
+
+
 def get_all_metrics_in_range(
     start_ts: int,
     end_ts: int,

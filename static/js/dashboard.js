@@ -1,6 +1,7 @@
 let cachedContainers = [];
 let sortKey = null;
 let sortDir = "asc";
+let lastTableHtml = "";
 
 const NUMERIC_SORT_KEYS = new Set(["cpu_percent", "memory_gb", "estimated_monthly_cost"]);
 
@@ -53,7 +54,7 @@ function renderContainersTable() {
     }
 
     const sorted = sortContainers(cachedContainers);
-    tbody.innerHTML = sorted.map(c => {
+    const html = sorted.map(c => {
         const cpu = c.cpu_percent !== null ? `${formatNum(c.cpu_percent, 1)}%` : "-";
         const ram = c.memory_gb !== null ? `${formatNum(c.memory_gb, 3)} GB` : "-";
         return `
@@ -69,12 +70,20 @@ function renderContainersTable() {
             </tr>
         `;
     }).join("");
+    if (html !== lastTableHtml) {
+        tbody.innerHTML = html;
+        lastTableHtml = html;
+    }
 }
 
-async function loadDashboard() {
+async function loadDashboard(force = false) {
+    if (!force && document.hidden) return;
     try {
         const res = await fetch("/api/dashboard");
         const data = await res.json();
+        if (typeof updateMonitorPill === "function" && data.heartbeat) {
+            updateMonitorPill(data.heartbeat);
+        }
 
         document.getElementById("stat-total").textContent = data.total_containers ?? 0;
         document.getElementById("stat-running").textContent = data.running_containers ?? 0;
@@ -119,6 +128,9 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     });
 
-    loadDashboard();
-    setInterval(loadDashboard, 30000);
+    loadDashboard(true);
+    setInterval(() => loadDashboard(false), 30000);
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) loadDashboard(true);
+    });
 });

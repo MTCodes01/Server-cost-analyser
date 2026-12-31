@@ -47,7 +47,7 @@ from database import (
     get_api_overview_stats,
     get_container,
     get_container_events,
-    get_container_metrics,
+    get_container_metrics_sampled,
     get_latest_heartbeat,
     get_latest_metrics_map,
     get_settings,
@@ -65,6 +65,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+# Suppress noisy per-request Werkzeug access logs in production
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 
 def _downsample_metrics(rows: List[Dict[str, Any]], max_points: int = 360) -> List[Dict[str, Any]]:
@@ -110,6 +112,7 @@ def create_app(
         monitor.start()
 
     dashboard_cache: Dict[str, Any] = {"ts": 0.0, "payload": None}
+    mtd_cache: Dict[str, Any] = {"ts": 0.0, "data": None}
     dashboard_lock = threading.Lock()
 
     def _compute_dashboard_payload() -> Dict[str, Any]:
@@ -123,11 +126,15 @@ def create_app(
 
         lookback_start = now_ts - 86400
         recent_costs = calculate_all_containers_cost(lookback_start, now_ts, db_path=db_path)
-        mtd_costs = (
-            recent_costs
-            if month_start_ts == lookback_start
-            else calculate_all_containers_cost(month_start_ts, now_ts, db_path=db_path)
-        )
+        now_mono = time.monotonic()
+        if month_start_ts == lookback_start:
+            mtd_costs = recent_costs
+        elif mtd_cache["data"] is not None and (now_mono - mtd_cache["ts"]) < 120.0:
+            mtd_costs = mtd_cache["data"]
+        else:
+            mtd_costs = calculate_all_containers_cost(month_start_ts, now_ts, db_path=db_path)
+            mtd_cache["ts"] = now_mono
+            mtd_cache["data"] = mtd_costs
 
         rows = []
         total_est_monthly = 0.0
@@ -389,38 +396,35 @@ def create_app(
         lifetime_start = int(container.get("first_seen") or 0)
         lifetime_cost = calculate_container_cost(cid, lifetime_start, now_ts, db_path=db_path)
 
-        raw_metrics = get_container_metrics(cid, start_ts=start_ts, end_ts=end_ts, db_path=db_path)
+        chart_metrics = get_container_metrics_sampled(cid, start_ts=start_ts, end_ts=end_ts, max_points=300, db_path=db_path)
         latest = get_latest_metrics_map(db_path=db_path).get(cid)
         events = get_container_events(cid, start_ts=start_ts, end_ts=end_ts, limit=50, db_path=db_path)
         cost_series = calculate_cost_timeseries(cid, start_ts, end_ts, db_path=db_path)
 
-        # Compute network rates (KB/s) between samples for the network chart
-        chart_metrics = _downsample_metrics(raw_metrics, max_points=300)
+        # Compute network rates (KB/s) between sampled tuple points for the network chart
         timeseries = []
         for idx, m in enumerate(chart_metrics):
+            # 0: timestamp, 1: status, 2: started_at, 3: cpu_percent,
+            # 4: memory_bytes, 5: net_rx_bytes, 6: net_tx_bytes, 7: storage_bytes
             net_rx_kbps = 0.0
             net_tx_kbps = 0.0
             if idx > 0:
                 prev = chart_metrics[idx - 1]
-                dt = int(m["timestamp"]) - int(prev["timestamp"])
-                if dt > 0 and m.get("started_at") == prev.get("started_at"):
-                    drx = max(0, int(m.get("net_rx_bytes") or 0) - int(prev.get("net_rx_bytes") or 0))
-                    dtx = max(0, int(m.get("net_tx_bytes") or 0) - int(prev.get("net_tx_bytes") or 0))
+                dt = int(m[0]) - int(prev[0])
+                if dt > 0 and m[2] == prev[2]:
+                    drx = max(0, int(m[5] or 0) - int(prev[5] or 0))
+                    dtx = max(0, int(m[6] or 0) - int(prev[6] or 0))
                     net_rx_kbps = round((drx / 1024.0) / dt, 2)
                     net_tx_kbps = round((dtx / 1024.0) / dt, 2)
             timeseries.append(
                 {
-                    "timestamp": m["timestamp"],
-                    "status": m["status"],
-                    "cpu_percent": round(float(m["cpu_percent"]), 2) if m.get("cpu_percent") is not None else 0.0,
-                    "ram_mb": round(float(m["memory_bytes"]) / (1024.0 ** 2), 2)
-                    if m.get("memory_bytes") is not None
-                    else 0.0,
+                    "timestamp": m[0],
+                    "status": m[1],
+                    "cpu_percent": round(float(m[3]), 2) if m[3] is not None else 0.0,
+                    "ram_mb": round(float(m[4]) / (1024.0 ** 2), 2) if m[4] is not None else 0.0,
                     "net_rx_kbps": net_rx_kbps,
                     "net_tx_kbps": net_tx_kbps,
-                    "storage_gb": round(float(m["storage_bytes"]) / (1024.0 ** 3), 4)
-                    if m.get("storage_bytes") is not None
-                    else 0.0,
+                    "storage_gb": round(float(m[7]) / (1024.0 ** 3), 4) if m[7] is not None else 0.0,
                 }
             )
 
@@ -464,6 +468,7 @@ def create_app(
 
         updated = update_settings(cleaned, db_path=db_path)
         dashboard_cache["payload"] = None
+        mtd_cache["data"] = None
         return jsonify({"settings": updated, "message": "Settings saved"})
 
     @app.route("/api/settings/reset", methods=["POST"])
@@ -471,6 +476,7 @@ def create_app(
     def api_settings_reset():
         updated = reset_settings(db_path=db_path)
         dashboard_cache["payload"] = None
+        mtd_cache["data"] = None
         return jsonify({"settings": updated, "message": "Settings reset to defaults"})
 
     # -------------------- Admin API Management Routes --------------------

@@ -94,36 +94,43 @@ function formatEpochShort(epochSec) {
     });
 }
 
+function updateMonitorPill(hb) {
+    const pill = document.getElementById("monitor-pill");
+    const text = document.getElementById("monitor-pill-text");
+    if (!pill || !text) return;
+    if (!hb) {
+        pill.className = "monitor-pill";
+        text.textContent = "Monitor starting...";
+        return;
+    }
+    const age = Math.floor(Date.now() / 1000) - hb.timestamp;
+    if (hb.status === "docker_unavailable") {
+        pill.className = "monitor-pill error";
+        text.textContent = "Docker unreachable";
+    } else if (hb.status === "error") {
+        pill.className = "monitor-pill error";
+        text.textContent = "Monitor error";
+    } else if (hb.status === "started") {
+        pill.className = "monitor-pill";
+        text.textContent = "Polling containers...";
+    } else if (age > 180) {
+        pill.className = "monitor-pill error";
+        text.textContent = `Stale (${age}s ago)`;
+    } else {
+        pill.className = "monitor-pill ok";
+        text.textContent = `Monitoring (${hb.containers_polled} containers)`;
+    }
+}
+
 async function refreshMonitorPill() {
+    if (document.hidden) return;
     const pill = document.getElementById("monitor-pill");
     const text = document.getElementById("monitor-pill-text");
     if (!pill || !text) return;
     try {
         const res = await fetch("/api/health");
         const data = await res.json();
-        const hb = data.heartbeat;
-        if (!hb) {
-            pill.className = "monitor-pill";
-            text.textContent = "Monitor starting...";
-            return;
-        }
-        const age = Math.floor(Date.now() / 1000) - hb.timestamp;
-        if (hb.status === "docker_unavailable") {
-            pill.className = "monitor-pill error";
-            text.textContent = "Docker unreachable";
-        } else if (hb.status === "error") {
-            pill.className = "monitor-pill error";
-            text.textContent = "Monitor error";
-        } else if (hb.status === "started") {
-            pill.className = "monitor-pill";
-            text.textContent = "Polling containers...";
-        } else if (age > 180) {
-            pill.className = "monitor-pill error";
-            text.textContent = `Stale (${age}s ago)`;
-        } else {
-            pill.className = "monitor-pill ok";
-            text.textContent = `Monitoring (${hb.containers_polled} containers)`;
-        }
+        updateMonitorPill(data.heartbeat);
     } catch {
         pill.className = "monitor-pill error";
         text.textContent = "Offline";
@@ -131,6 +138,9 @@ async function refreshMonitorPill() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-    refreshMonitorPill();
-    setInterval(refreshMonitorPill, 30000);
+    // On the Dashboard, /api/dashboard already includes heartbeat — avoid duplicate /api/health polls
+    if (window.location.pathname !== "/") {
+        refreshMonitorPill();
+        setInterval(refreshMonitorPill, 30000);
+    }
 });
