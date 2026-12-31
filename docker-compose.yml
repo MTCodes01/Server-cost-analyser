@@ -3,6 +3,14 @@ services:
     build: .
     container_name: docker-cost-tracker
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.50
+    pids_limit: 64
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "5050:5050"
     volumes:

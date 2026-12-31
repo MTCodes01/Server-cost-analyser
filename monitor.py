@@ -152,7 +152,7 @@ class DockerMonitor:
 
     def _get_client(self) -> docker.DockerClient:
         if self._client is None:
-            self._client = docker.from_env()
+            self._client = docker.from_env(timeout=10)
         return self._client
 
     def _refresh_volume_sizes(self, client: docker.DockerClient, now_mono: float) -> Dict[str, int]:
@@ -276,7 +276,7 @@ class DockerMonitor:
             }
 
         collected: List[Dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(_collect_container_data, c) for c in containers]
             for fut in concurrent.futures.as_completed(futures):
                 try:
