@@ -1,3 +1,4 @@
+from collections import Counter
 import concurrent.futures
 import logging
 import re
@@ -149,6 +150,8 @@ class DockerMonitor:
         self._client: Optional[docker.DockerClient] = None
         self._volume_sizes_cache: Dict[str, int] = {}
         self._last_df_at: float = 0.0
+        self._size_rw_cache: Dict[str, int] = {}
+        self._last_size_at: float = 0.0
 
     def _get_client(self) -> docker.DockerClient:
         if self._client is None:
@@ -157,10 +160,10 @@ class DockerMonitor:
 
     def _refresh_volume_sizes(self, client: docker.DockerClient, now_mono: float) -> Dict[str, int]:
         """
-        Fetch volume sizes via docker.df() every 5 minutes, pro-rated by RefCount
+        Fetch volume sizes via docker.df() every 10 minutes, pro-rated by RefCount
         to avoid double-counting shared volumes.
         """
-        if now_mono - self._last_df_at < 300.0 and self._volume_sizes_cache:
+        if now_mono - self._last_df_at < 600.0 and self._volume_sizes_cache:
             return self._volume_sizes_cache
         try:
             df_data = client.df()
@@ -178,6 +181,24 @@ class DockerMonitor:
         except Exception as exc:
             logger.debug("Unable to refresh volume df() sizes: %s", exc)
         return self._volume_sizes_cache
+
+    def _refresh_size_rw(self, client: docker.DockerClient, now_mono: float) -> Dict[str, int]:
+        """
+        Fetch container writable-layer sizes (SizeRw) every 10 minutes.
+        Calling containers(size=True) every 30s hammers dockerd overlay2 I/O.
+        """
+        if now_mono - self._last_size_at < 600.0 and self._size_rw_cache:
+            return self._size_rw_cache
+        try:
+            new_cache: Dict[str, int] = {}
+            for item in client.api.containers(all=True, size=True) or []:
+                if isinstance(item, dict) and item.get("Id"):
+                    new_cache[item["Id"]] = int(item.get("SizeRw", 0) or 0)
+            self._size_rw_cache = new_cache
+            self._last_size_at = now_mono
+        except Exception as exc:
+            logger.debug("api.containers(all=True, size=True) failed: %s", exc)
+        return self._size_rw_cache
 
     def poll_once(self) -> int:
         """Perform a single read-only poll of all Docker containers and persist metrics."""
@@ -201,37 +222,32 @@ class DockerMonitor:
             return 0
 
         vol_sizes = self._refresh_volume_sizes(client, now_mono)
-
-        # Fetch container writable-layer sizes (SizeRw) in one call
-        size_rw_map: Dict[str, int] = {}
-        try:
-            for item in client.api.containers(all=True, size=True) or []:
-                if isinstance(item, dict) and item.get("Id"):
-                    size_rw_map[item["Id"]] = int(item.get("SizeRw", 0) or 0)
-        except Exception as exc:
-            logger.debug("api.containers(all=True, size=True) failed: %s", exc)
+        size_rw_map = self._refresh_size_rw(client, now_mono)
 
         def _collect_container_data(container: Any) -> Dict[str, Any]:
             cid = container.id
             short_id = container.short_id
             name = (container.name or short_id).lstrip("/")
             list_attrs = container.attrs or {}
+            list_state_str = list_attrs.get("State") if isinstance(list_attrs.get("State"), str) else None
 
             writable_bytes = size_rw_map.get(cid, 0)
             volume_bytes = 0
             inspect_attrs: Dict[str, Any] = {}
-            try:
-                inspect_attrs = client.api.inspect_container(cid) or {}
-                if not writable_bytes:
-                    writable_bytes = int(inspect_attrs.get("SizeRw", 0) or 0)
-                mounts = inspect_attrs.get("Mounts") or []
-                for m in mounts:
-                    if m.get("Type") == "volume":
-                        vname = m.get("Name")
-                        if vname and vname in vol_sizes:
-                            volume_bytes += vol_sizes[vname]
-            except Exception as exc:
-                logger.debug("inspect_container failed for %s: %s", short_id, exc)
+            # Only inspect running containers (or when list state is unknown); skip stopped containers to reduce dockerd load
+            if list_state_str in (None, "running", "restarting"):
+                try:
+                    inspect_attrs = client.api.inspect_container(cid) or {}
+                    if not writable_bytes:
+                        writable_bytes = int(inspect_attrs.get("SizeRw", 0) or 0)
+                    mounts = inspect_attrs.get("Mounts") or []
+                    for m in mounts:
+                        if m.get("Type") == "volume":
+                            vname = m.get("Name")
+                            if vname and vname in vol_sizes:
+                                volume_bytes += vol_sizes[vname]
+                except Exception as exc:
+                    logger.debug("inspect_container failed for %s: %s", short_id, exc)
 
             # inspect_attrs has State as a dict; list_attrs has State as a string
             raw_state = inspect_attrs.get("State") if isinstance(inspect_attrs.get("State"), dict) else {}
@@ -286,11 +302,12 @@ class DockerMonitor:
 
         seen_ids = set()
         polled_count = 0
+        name_counts = Counter(item["name"] for item in collected)
 
         with get_connection(self.db_path) as conn:
             # Load existing known containers for event/restart/deletion detection
             existing_rows = conn.execute(
-                "SELECT id, status, started_at, restart_count, deleted_at FROM containers"
+                "SELECT id, name, status, started_at, restart_count, deleted_at FROM containers"
             ).fetchall()
             existing_map = {r["id"]: dict(r) for r in existing_rows}
 
@@ -309,6 +326,8 @@ class DockerMonitor:
             ).fetchall()
             last_metric_map = {r["container_id"]: dict(r) for r in last_metric_rows}
 
+            live_ids = {item["cid"] for item in collected}
+
             for item in collected:
                 cid = item["cid"]
                 seen_ids.add(cid)
@@ -326,29 +345,62 @@ class DockerMonitor:
                 stats = item["stats"]
 
                 prev = existing_map.get(cid)
-                if prev is None:
-                    # Inherit customer/app mapping from the most recent container with the same name (redeploy continuity)
-                    prev_by_name = conn.execute(
-                        """
-                        SELECT customer_id, hosting_account_id, application_name, service_identifier
-                        FROM containers
-                        WHERE name = ? AND (
-                            customer_id IS NOT NULL OR hosting_account_id IS NOT NULL
-                            OR application_name IS NOT NULL OR service_identifier IS NOT NULL
-                        )
-                        ORDER BY last_seen DESC
-                        LIMIT 1
-                        """,
-                        (name,),
-                    ).fetchone()
-                    inherited = dict(prev_by_name) if prev_by_name else {}
+                if prev is None and name_counts[name] == 1:
+                    # Track by container name when only 1 live container has this name:
+                    # re-point the previous (replaced/deleted) container with the same name to this new ID.
+                    old_candidates = [
+                        r for r in existing_map.values()
+                        if r["name"] == name and r["id"] not in live_ids
+                    ]
+                    if old_candidates:
+                        old_candidates.sort(key=lambda r: r["id"])
+                        primary_old = old_candidates[-1]
+                        old_id = primary_old["id"]
 
+                        # Merge any older deleted duplicates of the same name into cid
+                        for old_row in old_candidates:
+                            oid = old_row["id"]
+                            conn.execute("UPDATE metrics SET container_id = ? WHERE container_id = ?", (cid, oid))
+                            conn.execute("UPDATE container_events SET container_id = ? WHERE container_id = ?", (cid, oid))
+                            if oid != old_id:
+                                conn.execute("DELETE FROM containers WHERE id = ?", (oid,))
+
+                        conn.execute(
+                            """
+                            UPDATE containers
+                            SET id = ?, short_id = ?, image = ?, status = ?, started_at = ?,
+                                restart_count = ?, last_seen = ?, deleted_at = NULL
+                            WHERE id = ?
+                            """,
+                            (cid, short_id, image_name, status, started_at_str, restart_count, now_ts, old_id),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO container_events (container_id, timestamp, event_type, details)
+                            VALUES (?, ?, 'redeployed', ?)
+                            """,
+                            (cid, now_ts, f"Container '{name}' redeployed ({old_id[:12]} -> {short_id}); history preserved"),
+                        )
+                        if old_id in last_metric_map:
+                            last_metric_map[cid] = last_metric_map.pop(old_id)
+                        existing_map.pop(old_id, None)
+                        prev = {
+                            "id": cid,
+                            "name": name,
+                            "status": status,
+                            "started_at": started_at_str,
+                            "restart_count": restart_count,
+                            "deleted_at": None,
+                        }
+                        existing_map[cid] = prev
+
+                if prev is None:
+                    # Brand-new container (or 2+ live containers share the same name -> track by ID)
                     conn.execute(
                         """
                         INSERT INTO containers
-                        (id, short_id, name, image, status, created_at, started_at, restart_count, first_seen, last_seen, deleted_at,
-                         customer_id, hosting_account_id, application_name, service_identifier)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+                        (id, short_id, name, image, status, created_at, started_at, restart_count, first_seen, last_seen, deleted_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                         """,
                         (
                             cid,
@@ -361,21 +413,14 @@ class DockerMonitor:
                             restart_count,
                             now_ts,
                             now_ts,
-                            inherited.get("customer_id"),
-                            inherited.get("hosting_account_id"),
-                            inherited.get("application_name"),
-                            inherited.get("service_identifier"),
                         ),
                     )
-                    detail_msg = f"Container '{name}' discovered ({status})"
-                    if inherited.get("customer_id"):
-                        detail_msg += f" · inherited customer '{inherited['customer_id']}'"
                     conn.execute(
                         """
                         INSERT INTO container_events (container_id, timestamp, event_type, details)
                         VALUES (?, ?, 'created', ?)
                         """,
-                        (cid, now_ts, detail_msg),
+                        (cid, now_ts, f"Container '{name}' discovered ({status})"),
                     )
                 else:
                     # Detect restarts & status transitions

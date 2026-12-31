@@ -481,10 +481,52 @@ class CostTrackerTests(unittest.TestCase):
         mon.poll_once()
 
         all_c = {c["id"]: c for c in get_all_containers(self.db_path)}
+        # Old deleted container was consolidated into new_id (single continuous record)
+        self.assertNotIn(old_id, all_c)
+        self.assertIn(new_id, all_c)
         self.assertEqual(all_c[new_id]["customer_id"], "cust_redeploy")
         self.assertEqual(all_c[new_id]["hosting_account_id"], "acct_1")
         self.assertEqual(all_c[new_id]["application_name"], "portal")
         self.assertEqual(all_c[new_id]["service_identifier"], "web")
+
+    def test_duplicate_live_names_tracked_by_container_id(self):
+        id_1 = "55" * 32
+        id_2 = "66" * 32
+
+        def _make_fake(cid):
+            fc = MagicMock()
+            fc.id = cid
+            fc.short_id = cid[:12]
+            fc.name = "dup-app"
+            fc.status = "running"
+            fc.attrs = {"Id": cid, "Names": ["/dup-app"], "Image": "nginx:alpine", "State": "running", "Created": 1700000600}
+            fc.stats.return_value = {
+                "cpu_stats": {"cpu_usage": {"total_usage": 1_000_000_000}, "system_cpu_usage": 10_000_000_000, "online_cpus": 1},
+                "precpu_stats": {"cpu_usage": {"total_usage": 500_000_000}, "system_cpu_usage": 5_000_000_000},
+                "memory_stats": {"usage": 100_000_000, "limit": 1_000_000_000, "stats": {"inactive_file": 0}},
+                "networks": {},
+                "blkio_stats": {"io_service_bytes_recursive": []},
+            }
+            return fc
+
+        fake_client = MagicMock()
+        fake_client.containers.list.return_value = [_make_fake(id_1), _make_fake(id_2)]
+        fake_client.api.containers.return_value = [{"Id": id_1, "SizeRw": 1024}, {"Id": id_2, "SizeRw": 1024}]
+        fake_client.df.return_value = {"Volumes": []}
+        fake_client.api.inspect_container.side_effect = lambda cid: {
+            "State": {"Status": "running", "StartedAt": "2026-12-31T10:00:00Z"},
+            "RestartCount": 0,
+            "Config": {"Image": "nginx:alpine"},
+            "Mounts": [],
+        }
+
+        mon = DockerMonitor(db_path=self.db_path)
+        mon._client = fake_client
+        polled = mon.poll_once()
+        self.assertEqual(polled, 2)
+        all_c = {c["id"]: c for c in get_all_containers(self.db_path)}
+        self.assertIn(id_1, all_c)
+        self.assertIn(id_2, all_c)
 
     def test_monitor_poll_once_handles_list_attrs_shape(self):
         fake_container = MagicMock()

@@ -108,6 +108,8 @@ def create_app(
     if start_monitor:
         monitor.start()
 
+    dashboard_cache: Dict[str, Any] = {"ts": 0.0, "payload": None}
+
     @app.context_processor
     def inject_security_context():
         return {"csrf_token": get_csrf_token() if is_authenticated_session() else ""}
@@ -229,6 +231,10 @@ def create_app(
     @app.route("/api/dashboard")
     @login_required
     def api_dashboard():
+        now_mono = time.monotonic()
+        if dashboard_cache["payload"] is not None and (now_mono - dashboard_cache["ts"]) < 20.0:
+            return jsonify(dashboard_cache["payload"])
+
         now_ts = int(time.time())
         now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
         month_start_ts = int(now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
@@ -282,18 +288,19 @@ def create_app(
         most_expensive = max(active_for_ranking, key=lambda x: x["estimated_monthly_cost"], default=None)
         least_expensive = min(active_for_ranking, key=lambda x: x["estimated_monthly_cost"], default=None)
 
-        return jsonify(
-            {
-                "total_containers": len(containers),
-                "running_containers": running_count,
-                "total_server_expense_mtd": mtd_costs["total_server_expense"],
-                "estimated_monthly_expense": round(total_est_monthly, 2),
-                "most_expensive": most_expensive,
-                "least_expensive": least_expensive,
-                "containers": rows,
-                "heartbeat": heartbeat,
-            }
-        )
+        payload = {
+            "total_containers": len(containers),
+            "running_containers": running_count,
+            "total_server_expense_mtd": mtd_costs["total_server_expense"],
+            "estimated_monthly_expense": round(total_est_monthly, 2),
+            "most_expensive": most_expensive,
+            "least_expensive": least_expensive,
+            "containers": rows,
+            "heartbeat": heartbeat,
+        }
+        dashboard_cache["ts"] = time.monotonic()
+        dashboard_cache["payload"] = payload
+        return jsonify(payload)
 
     @app.route("/api/calculate")
     @login_required
@@ -436,12 +443,14 @@ def create_app(
                 cleaned[key] = val
 
         updated = update_settings(cleaned, db_path=db_path)
+        dashboard_cache["payload"] = None
         return jsonify({"settings": updated, "message": "Settings saved"})
 
     @app.route("/api/settings/reset", methods=["POST"])
     @login_required
     def api_settings_reset():
         updated = reset_settings(db_path=db_path)
+        dashboard_cache["payload"] = None
         return jsonify({"settings": updated, "message": "Settings reset to defaults"})
 
     # -------------------- Admin API Management Routes --------------------
