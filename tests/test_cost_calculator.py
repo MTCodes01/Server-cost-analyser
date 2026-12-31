@@ -553,6 +553,40 @@ class CostTrackerTests(unittest.TestCase):
             cnt = conn.execute("SELECT COUNT(*) FROM metrics WHERE container_id = ?", (live,)).fetchone()[0]
             self.assertEqual(cnt, 3)
 
+    def test_hourly_rollups_match_raw_integration_exactly(self):
+        from database import backfill_hourly_rollups_if_empty
+
+        cid = "aa" * 32
+        self._insert_container(cid, "rollup-test")
+        # 5 hours aligned cleanly + partial boundary: 1700000000 .. 1700018000 (301 samples, 60s apart)
+        base_ts = 1_700_000_000
+        for i in range(301):
+            ts = base_ts + i * 60
+            self._insert_metric(
+                cid,
+                ts,
+                cpu_percent=25.0,
+                cpu_total_ns=i * 15 * 1_000_000_000,
+                memory_bytes=int(0.5 * BYTES_PER_GB),
+                net_rx=i * 1_000_000,
+                net_tx=i * 500_000,
+                storage_bytes=int(2 * BYTES_PER_GB),
+            )
+
+        # Raw calculation (before rollups exist)
+        raw_res = calculate_all_containers_cost(base_ts, base_ts + 18000, db_path=self.db_path)["containers"][cid]
+
+        # Backfill hourly_rollups and recalculate
+        hours_added = backfill_hourly_rollups_if_empty(self.db_path)
+        self.assertGreater(hours_added, 0)
+        rollup_res = calculate_all_containers_cost(base_ts, base_ts + 18000, db_path=self.db_path)["containers"][cid]
+
+        self.assertAlmostEqual(rollup_res["cpu_core_hours"], raw_res["cpu_core_hours"], places=4)
+        self.assertAlmostEqual(rollup_res["ram_gb_hours"], raw_res["ram_gb_hours"], places=4)
+        self.assertAlmostEqual(rollup_res["net_rx_gb"], raw_res["net_rx_gb"], places=4)
+        self.assertAlmostEqual(rollup_res["storage_gb_months"], raw_res["storage_gb_months"], places=5)
+        self.assertAlmostEqual(rollup_res["total_expense"], raw_res["total_expense"], places=2)
+
     def test_monitor_poll_once_handles_list_attrs_shape(self):
         fake_container = MagicMock()
         fake_container.id = "e1" * 32

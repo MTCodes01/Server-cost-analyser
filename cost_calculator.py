@@ -6,6 +6,7 @@ from database import (
     get_all_metrics_tuples_in_range,
     get_container_events,
     get_container_metrics,
+    get_hourly_rollups_summary,
     get_settings,
 )
 
@@ -162,15 +163,23 @@ def _integrate_container_samples(
         "gap_seconds": gap_seconds,
         "gap_count": gap_count,
         "runtime_seconds": runtime_seconds,
+        "cpu_ns_total": cpu_ns_total,
         "cpu_core_hours": cpu_core_hours,
         "avg_cpu_percent": avg_cpu_percent,
         "peak_cpu_percent": peak_cpu_percent,
+        "ram_byte_seconds": ram_byte_seconds,
         "ram_gb_hours": ram_gb_hours,
         "avg_ram_gb": avg_ram_gb,
+        "net_rx_bytes": net_rx_total,
+        "net_tx_bytes": net_tx_total,
         "net_rx_gb": net_rx_total / BYTES_PER_GB,
         "net_tx_gb": net_tx_total / BYTES_PER_GB,
+        "blk_read_bytes": blk_read_total,
+        "blk_write_bytes": blk_write_total,
         "blk_read_gb": blk_read_total / BYTES_PER_GB,
         "blk_write_gb": blk_write_total / BYTES_PER_GB,
+        "storage_byte_seconds": storage_byte_seconds,
+        "storage_seconds": storage_seconds,
         "storage_gb_months": storage_gb_months,
         "avg_storage_gb": avg_storage_gb,
         "counter_resets": counter_resets,
@@ -298,15 +307,23 @@ def _integrate_container_tuples(
         "gap_seconds": gap_seconds,
         "gap_count": gap_count,
         "runtime_seconds": runtime_seconds,
+        "cpu_ns_total": cpu_ns_total,
         "cpu_core_hours": cpu_core_hours,
         "avg_cpu_percent": avg_cpu_percent,
         "peak_cpu_percent": peak_cpu_percent,
+        "ram_byte_seconds": ram_byte_seconds,
         "ram_gb_hours": ram_gb_hours,
         "avg_ram_gb": avg_ram_gb,
+        "net_rx_bytes": net_rx_total,
+        "net_tx_bytes": net_tx_total,
         "net_rx_gb": net_rx_total / BYTES_PER_GB,
         "net_tx_gb": net_tx_total / BYTES_PER_GB,
+        "blk_read_bytes": blk_read_total,
+        "blk_write_bytes": blk_write_total,
         "blk_read_gb": blk_read_total / BYTES_PER_GB,
         "blk_write_gb": blk_write_total / BYTES_PER_GB,
+        "storage_byte_seconds": storage_byte_seconds,
+        "storage_seconds": storage_seconds,
         "storage_gb_months": storage_gb_months,
         "avg_storage_gb": avg_storage_gb,
         "counter_resets": counter_resets,
@@ -333,6 +350,52 @@ def _compute_share(
     return 0.0
 
 
+def _combine_usage_parts(parts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Combine pre-aggregated rollup stats and boundary-hour integrated stats."""
+    sample_count = sum(p["sample_count"] for p in parts)
+    monitored_seconds = sum(p["monitored_seconds"] for p in parts)
+    gap_seconds = sum(p["gap_seconds"] for p in parts)
+    gap_count = sum(p["gap_count"] for p in parts)
+    runtime_seconds = sum(p["runtime_seconds"] for p in parts)
+    cpu_ns_total = sum(p["cpu_ns_total"] for p in parts)
+    peak_cpu_percent = max((p["peak_cpu_percent"] for p in parts), default=0.0)
+    ram_byte_seconds = sum(p["ram_byte_seconds"] for p in parts)
+    net_rx_bytes = sum(p["net_rx_bytes"] for p in parts)
+    net_tx_bytes = sum(p["net_tx_bytes"] for p in parts)
+    blk_read_bytes = sum(p["blk_read_bytes"] for p in parts)
+    blk_write_bytes = sum(p["blk_write_bytes"] for p in parts)
+    storage_byte_seconds = sum(p["storage_byte_seconds"] for p in parts)
+    storage_seconds = sum(p["storage_seconds"] for p in parts)
+    counter_resets = sum(p["counter_resets"] for p in parts)
+
+    cpu_core_hours = cpu_ns_total / (1_000_000_000.0 * SECONDS_PER_HOUR)
+    avg_cpu_percent = ((cpu_ns_total / 1_000_000_000.0) / float(runtime_seconds) * 100.0) if runtime_seconds > 0 else 0.0
+    ram_gb_hours = ram_byte_seconds / (BYTES_PER_GB * SECONDS_PER_HOUR)
+    avg_ram_gb = ((ram_byte_seconds / float(runtime_seconds)) / BYTES_PER_GB) if runtime_seconds > 0 else 0.0
+    storage_gb_months = storage_byte_seconds / (BYTES_PER_GB * SECONDS_PER_MONTH)
+    avg_storage_gb = ((storage_byte_seconds / float(storage_seconds)) / BYTES_PER_GB) if storage_seconds > 0 else 0.0
+
+    return {
+        "sample_count": sample_count,
+        "monitored_seconds": monitored_seconds,
+        "gap_seconds": gap_seconds,
+        "gap_count": gap_count,
+        "runtime_seconds": runtime_seconds,
+        "cpu_core_hours": cpu_core_hours,
+        "avg_cpu_percent": avg_cpu_percent,
+        "peak_cpu_percent": peak_cpu_percent,
+        "ram_gb_hours": ram_gb_hours,
+        "avg_ram_gb": avg_ram_gb,
+        "net_rx_gb": net_rx_bytes / BYTES_PER_GB,
+        "net_tx_gb": net_tx_bytes / BYTES_PER_GB,
+        "blk_read_gb": blk_read_bytes / BYTES_PER_GB,
+        "blk_write_gb": blk_write_bytes / BYTES_PER_GB,
+        "storage_gb_months": storage_gb_months,
+        "avg_storage_gb": avg_storage_gb,
+        "counter_resets": counter_resets,
+    }
+
+
 def calculate_all_containers_cost(
     start_ts: int,
     end_ts: int,
@@ -341,7 +404,8 @@ def calculate_all_containers_cost(
 ) -> Dict[str, Any]:
     """
     Calculate measured usage and allocated hosting costs for all containers
-    in [start_ts, end_ts].
+    in [start_ts, end_ts]. Uses hourly_rollups for interior hours and raw metrics
+    only for partial boundary hours (with automatic raw fallback if rollups are absent).
     """
     if settings is None:
         settings = get_settings(db_path)
@@ -350,13 +414,56 @@ def calculate_all_containers_cost(
     max_gap = max(120, int(poll_interval * GAP_MULTIPLIER))
 
     containers = get_all_containers(db_path)
-    metrics_by_cid = get_all_metrics_tuples_in_range(start_ts, end_ts, db_path)
-
     usage_by_cid: Dict[str, Dict[str, Any]] = {}
-    for c in containers:
-        cid = c["id"]
-        samples = metrics_by_cid.get(cid, [])
-        usage_by_cid[cid] = _integrate_container_tuples(samples, max_gap)
+
+    first_full_hour = ((start_ts + 3599) // 3600) * 3600
+    last_full_hour = (end_ts // 3600) * 3600
+
+    rollups_map: Dict[str, Dict[str, Any]] = {}
+    if (end_ts - start_ts) > 7200 and first_full_hour < last_full_hour:
+        rollups_map = get_hourly_rollups_summary(first_full_hour, last_full_hour, db_path)
+
+    if rollups_map:
+        left_metrics = (
+            get_all_metrics_tuples_in_range(start_ts, first_full_hour - 1, db_path)
+            if start_ts < first_full_hour
+            else {}
+        )
+        right_start = max(start_ts, last_full_hour - max_gap)
+        right_metrics = (
+            get_all_metrics_tuples_in_range(right_start, end_ts, db_path)
+            if last_full_hour <= end_ts
+            else {}
+        )
+        for c in containers:
+            cid = c["id"]
+            parts: List[Dict[str, Any]] = []
+            if cid in left_metrics:
+                parts.append(_integrate_container_tuples(left_metrics[cid], max_gap))
+            if cid in rollups_map:
+                parts.append(rollups_map[cid])
+            if cid in right_metrics:
+                # Only count intervals whose end timestamp >= last_full_hour so we include
+                # the boundary-crossing interval without double-counting interior rollups
+                rm = right_metrics[cid]
+                last_before = None
+                right_slice: List[tuple] = []
+                for s in rm:
+                    if int(s[1]) < last_full_hour:
+                        last_before = s
+                    else:
+                        if not right_slice and last_before is not None:
+                            right_slice.append(last_before)
+                        right_slice.append(s)
+                if len(right_slice) >= 2:
+                    parts.append(_integrate_container_tuples(right_slice, max_gap))
+            usage_by_cid[cid] = _combine_usage_parts(parts) if parts else _integrate_container_tuples([], max_gap)
+    else:
+        metrics_by_cid = get_all_metrics_tuples_in_range(start_ts, end_ts, db_path)
+        for c in containers:
+            cid = c["id"]
+            samples = metrics_by_cid.get(cid, [])
+            usage_by_cid[cid] = _integrate_container_tuples(samples, max_gap)
 
     total_cpu_ch = sum(u["cpu_core_hours"] for u in usage_by_cid.values())
     total_ram_gbh = sum(u["ram_gb_hours"] for u in usage_by_cid.values())

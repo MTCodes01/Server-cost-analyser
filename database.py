@@ -155,6 +155,29 @@ def init_db(db_path: str = DB_PATH) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_api_logs_ts ON api_logs (timestamp);
             CREATE INDEX IF NOT EXISTS idx_api_logs_key ON api_logs (key_id, timestamp);
+
+            CREATE TABLE IF NOT EXISTS hourly_rollups (
+                container_id TEXT NOT NULL,
+                hour_ts INTEGER NOT NULL,
+                sample_count INTEGER NOT NULL DEFAULT 0,
+                monitored_seconds INTEGER NOT NULL DEFAULT 0,
+                gap_seconds INTEGER NOT NULL DEFAULT 0,
+                gap_count INTEGER NOT NULL DEFAULT 0,
+                runtime_seconds INTEGER NOT NULL DEFAULT 0,
+                cpu_ns_total INTEGER NOT NULL DEFAULT 0,
+                peak_cpu_percent REAL NOT NULL DEFAULT 0.0,
+                ram_byte_seconds REAL NOT NULL DEFAULT 0.0,
+                net_rx_bytes INTEGER NOT NULL DEFAULT 0,
+                net_tx_bytes INTEGER NOT NULL DEFAULT 0,
+                blk_read_bytes INTEGER NOT NULL DEFAULT 0,
+                blk_write_bytes INTEGER NOT NULL DEFAULT 0,
+                storage_byte_seconds REAL NOT NULL DEFAULT 0.0,
+                storage_seconds INTEGER NOT NULL DEFAULT 0,
+                counter_resets INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (container_id, hour_ts)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_rollups_hour ON hourly_rollups (hour_ts);
             """
         )
 
@@ -183,6 +206,107 @@ def init_db(db_path: str = DB_PATH) -> None:
             )
 
     consolidate_duplicate_names(db_path)
+    backfill_hourly_rollups_if_empty(db_path)
+
+
+def backfill_hourly_rollups_if_empty(db_path: str = DB_PATH) -> int:
+    """
+    If hourly_rollups is empty but metrics has historical rows, stream-backfill
+    hourly_rollups one container at a time (constant low RAM).
+    """
+    from config import GAP_MULTIPLIER
+
+    with get_connection(db_path) as conn:
+        has_rollups = conn.execute("SELECT 1 FROM hourly_rollups LIMIT 1").fetchone()
+        if has_rollups:
+            return 0
+        has_metrics = conn.execute("SELECT 1 FROM metrics LIMIT 1").fetchone()
+        if not has_metrics:
+            return 0
+
+        poll_row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'poll_interval_seconds'"
+        ).fetchone()
+        poll_interval = float(poll_row["value"]) if poll_row else 30.0
+        max_gap = max(120, int(poll_interval * GAP_MULTIPLIER))
+
+        cids = [r[0] for r in conn.execute("SELECT DISTINCT container_id FROM metrics").fetchall()]
+        conn.row_factory = None
+        total_hours = 0
+
+        for cid in cids:
+            rows = conn.execute(
+                """
+                SELECT timestamp, status, started_at, cpu_percent, cpu_total_ns,
+                       memory_bytes, net_rx_bytes, net_tx_bytes,
+                       blk_read_bytes, blk_write_bytes, storage_bytes
+                FROM metrics
+                WHERE container_id = ?
+                ORDER BY timestamp ASC
+                """,
+                (cid,),
+            ).fetchall()
+            if not rows:
+                continue
+
+            buckets: Dict[int, List[Any]] = {}
+            for idx, r in enumerate(rows):
+                h_ts = (int(r[0]) // 3600) * 3600
+                b = buckets.get(h_ts)
+                if b is None:
+                    # [samples, mon_s, gap_s, gap_c, run_s, cpu_ns, peak_cpu, ram_bs, rx, tx, br, bw, st_bs, st_s, resets]
+                    b = [0, 0, 0, 0, 0, 0, 0.0, 0.0, 0, 0, 0, 0, 0.0, 0, 0]
+                    buckets[h_ts] = b
+                b[0] += 1
+                if r[1] == "running" and r[3] is not None and float(r[3]) > b[6]:
+                    b[6] = float(r[3])
+                if idx == 0:
+                    continue
+                prev = rows[idx - 1]
+                dt = int(r[0]) - int(prev[0])
+                if dt <= 0:
+                    continue
+                if dt > max_gap:
+                    b[2] += dt
+                    b[3] += 1
+                    continue
+                b[1] += dt
+                if r[1] != "deleted":
+                    b[12] += ((float(prev[10] or 0) + float(r[10] or 0)) / 2.0) * dt
+                    b[13] += dt
+                if r[1] == "running":
+                    b[4] += dt
+                    same_boot = prev[1] == "running" and prev[2] is not None and prev[2] == r[2]
+                    if r[4] is not None:
+                        c_cpu = int(r[4])
+                        p_cpu = int(prev[4]) if prev[4] is not None else None
+                        if same_boot and p_cpu is not None and c_cpu >= p_cpu:
+                            b[5] += c_cpu - p_cpu
+                        else:
+                            if same_boot and p_cpu is not None and c_cpu < p_cpu:
+                                b[14] += 1
+                            b[5] += c_cpu
+                    if r[5] is not None:
+                        avg_m = (float(prev[5]) + float(r[5])) / 2.0 if (prev[1] == "running" and prev[5] is not None) else float(r[5])
+                        b[7] += avg_m * dt
+                    for col_i, b_i in ((6, 8), (7, 9), (8, 10), (9, 11)):
+                        cv = int(r[col_i] or 0)
+                        pv = int(prev[col_i] or 0)
+                        b[b_i] += (cv - pv) if (same_boot and cv >= pv) else cv
+
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO hourly_rollups (
+                    container_id, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
+                    runtime_seconds, cpu_ns_total, peak_cpu_percent, ram_byte_seconds,
+                    net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
+                    storage_byte_seconds, storage_seconds, counter_resets
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [(cid, h_ts, *vals) for h_ts, vals in buckets.items()],
+            )
+            total_hours += len(buckets)
+        return total_hours
 
 
 def consolidate_duplicate_names(db_path: str = DB_PATH) -> int:
@@ -226,6 +350,40 @@ def consolidate_duplicate_names(db_path: str = DB_PATH) -> int:
                     continue
                 conn.execute("UPDATE metrics SET container_id = ? WHERE container_id = ?", (primary_id, oid))
                 conn.execute("UPDATE container_events SET container_id = ? WHERE container_id = ?", (primary_id, oid))
+                # Merge hourly_rollups safely on (container_id, hour_ts)
+                conn.execute(
+                    """
+                    INSERT INTO hourly_rollups (
+                        container_id, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
+                        runtime_seconds, cpu_ns_total, peak_cpu_percent, ram_byte_seconds,
+                        net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
+                        storage_byte_seconds, storage_seconds, counter_resets
+                    )
+                    SELECT ?, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
+                           runtime_seconds, cpu_ns_total, peak_cpu_percent, ram_byte_seconds,
+                           net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
+                           storage_byte_seconds, storage_seconds, counter_resets
+                    FROM hourly_rollups WHERE container_id = ?
+                    ON CONFLICT(container_id, hour_ts) DO UPDATE SET
+                        sample_count = hourly_rollups.sample_count + excluded.sample_count,
+                        monitored_seconds = hourly_rollups.monitored_seconds + excluded.monitored_seconds,
+                        gap_seconds = hourly_rollups.gap_seconds + excluded.gap_seconds,
+                        gap_count = hourly_rollups.gap_count + excluded.gap_count,
+                        runtime_seconds = hourly_rollups.runtime_seconds + excluded.runtime_seconds,
+                        cpu_ns_total = hourly_rollups.cpu_ns_total + excluded.cpu_ns_total,
+                        peak_cpu_percent = MAX(hourly_rollups.peak_cpu_percent, excluded.peak_cpu_percent),
+                        ram_byte_seconds = hourly_rollups.ram_byte_seconds + excluded.ram_byte_seconds,
+                        net_rx_bytes = hourly_rollups.net_rx_bytes + excluded.net_rx_bytes,
+                        net_tx_bytes = hourly_rollups.net_tx_bytes + excluded.net_tx_bytes,
+                        blk_read_bytes = hourly_rollups.blk_read_bytes + excluded.blk_read_bytes,
+                        blk_write_bytes = hourly_rollups.blk_write_bytes + excluded.blk_write_bytes,
+                        storage_byte_seconds = hourly_rollups.storage_byte_seconds + excluded.storage_byte_seconds,
+                        storage_seconds = hourly_rollups.storage_seconds + excluded.storage_seconds,
+                        counter_resets = hourly_rollups.counter_resets + excluded.counter_resets
+                    """,
+                    (primary_id, oid),
+                )
+                conn.execute("DELETE FROM hourly_rollups WHERE container_id = ?", (oid,))
                 conn.execute("DELETE FROM containers WHERE id = ?", (oid,))
                 merged_count += 1
 
@@ -440,6 +598,65 @@ def get_all_metrics_tuples_in_range(
     for row in rows:
         grouped.setdefault(row[0], []).append(row)
     return grouped
+
+
+def get_hourly_rollups_summary(
+    start_hour_ts: int,
+    end_hour_ts_excl: int,
+    db_path: str = DB_PATH,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Aggregate pre-computed hourly_rollups in [start_hour_ts, end_hour_ts_excl)
+    using SQLite SUM/MAX (returns <= 1 row per container in <1ms).
+    """
+    if end_hour_ts_excl <= start_hour_ts:
+        return {}
+    with get_connection(db_path) as conn:
+        conn.row_factory = None
+        rows = conn.execute(
+            """
+            SELECT container_id,
+                   SUM(sample_count),
+                   SUM(monitored_seconds),
+                   SUM(gap_seconds),
+                   SUM(gap_count),
+                   SUM(runtime_seconds),
+                   SUM(cpu_ns_total),
+                   MAX(peak_cpu_percent),
+                   SUM(ram_byte_seconds),
+                   SUM(net_rx_bytes),
+                   SUM(net_tx_bytes),
+                   SUM(blk_read_bytes),
+                   SUM(blk_write_bytes),
+                   SUM(storage_byte_seconds),
+                   SUM(storage_seconds),
+                   SUM(counter_resets)
+            FROM hourly_rollups
+            WHERE hour_ts >= ? AND hour_ts < ?
+            GROUP BY container_id
+            """,
+            (int(start_hour_ts), int(end_hour_ts_excl)),
+        ).fetchall()
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        out[r[0]] = {
+            "sample_count": int(r[1] or 0),
+            "monitored_seconds": int(r[2] or 0),
+            "gap_seconds": int(r[3] or 0),
+            "gap_count": int(r[4] or 0),
+            "runtime_seconds": int(r[5] or 0),
+            "cpu_ns_total": int(r[6] or 0),
+            "peak_cpu_percent": float(r[7] or 0.0),
+            "ram_byte_seconds": float(r[8] or 0.0),
+            "net_rx_bytes": int(r[9] or 0),
+            "net_tx_bytes": int(r[10] or 0),
+            "blk_read_bytes": int(r[11] or 0),
+            "blk_write_bytes": int(r[12] or 0),
+            "storage_byte_seconds": float(r[13] or 0.0),
+            "storage_seconds": int(r[14] or 0),
+            "counter_resets": int(r[15] or 0),
+        }
+    return out
 
 
 def get_container_events(

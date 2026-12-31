@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import docker
 from docker.errors import APIError, DockerException, NotFound
 
-from config import DB_PATH, DEFAULT_POLL_INTERVAL
+from config import DB_PATH, DEFAULT_POLL_INTERVAL, GAP_MULTIPLIER
 from database import get_connection, get_settings
 
 logger = logging.getLogger("cost_tracker.monitor")
@@ -317,7 +317,9 @@ class DockerMonitor:
             if not self._last_metric_cache:
                 last_metric_rows = conn.execute(
                     """
-                    SELECT m.container_id, m.timestamp, m.cpu_total_ns, m.net_rx_bytes, m.net_tx_bytes
+                    SELECT m.container_id, m.timestamp, m.status, m.started_at,
+                           m.cpu_total_ns, m.memory_bytes, m.net_rx_bytes, m.net_tx_bytes,
+                           m.blk_read_bytes, m.blk_write_bytes, m.storage_bytes
                     FROM metrics m
                     INNER JOIN (
                         SELECT MAX(id) AS max_id
@@ -329,9 +331,17 @@ class DockerMonitor:
                 self._last_metric_cache = {r["container_id"]: dict(r) for r in last_metric_rows}
             last_metric_map = self._last_metric_cache
 
+            poll_row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'poll_interval_seconds'"
+            ).fetchone()
+            poll_interval = float(poll_row["value"]) if poll_row else float(DEFAULT_POLL_INTERVAL)
+            max_gap = max(120, int(poll_interval * GAP_MULTIPLIER))
+
             live_ids = {item["cid"] for item in collected}
             metrics_batch: List[tuple] = []
             events_batch: List[tuple] = []
+            rollup_batch: List[tuple] = []
+            hour_ts = (now_ts // 3600) * 3600
 
             for item in collected:
                 cid = item["cid"]
@@ -367,6 +377,39 @@ class DockerMonitor:
                             oid = old_row["id"]
                             conn.execute("UPDATE metrics SET container_id = ? WHERE container_id = ?", (cid, oid))
                             conn.execute("UPDATE container_events SET container_id = ? WHERE container_id = ?", (cid, oid))
+                            conn.execute(
+                                """
+                                INSERT INTO hourly_rollups (
+                                    container_id, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
+                                    runtime_seconds, cpu_ns_total, peak_cpu_percent, ram_byte_seconds,
+                                    net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
+                                    storage_byte_seconds, storage_seconds, counter_resets
+                                )
+                                SELECT ?, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
+                                       runtime_seconds, cpu_ns_total, peak_cpu_percent, ram_byte_seconds,
+                                       net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
+                                       storage_byte_seconds, storage_seconds, counter_resets
+                                FROM hourly_rollups WHERE container_id = ?
+                                ON CONFLICT(container_id, hour_ts) DO UPDATE SET
+                                    sample_count = hourly_rollups.sample_count + excluded.sample_count,
+                                    monitored_seconds = hourly_rollups.monitored_seconds + excluded.monitored_seconds,
+                                    gap_seconds = hourly_rollups.gap_seconds + excluded.gap_seconds,
+                                    gap_count = hourly_rollups.gap_count + excluded.gap_count,
+                                    runtime_seconds = hourly_rollups.runtime_seconds + excluded.runtime_seconds,
+                                    cpu_ns_total = hourly_rollups.cpu_ns_total + excluded.cpu_ns_total,
+                                    peak_cpu_percent = MAX(hourly_rollups.peak_cpu_percent, excluded.peak_cpu_percent),
+                                    ram_byte_seconds = hourly_rollups.ram_byte_seconds + excluded.ram_byte_seconds,
+                                    net_rx_bytes = hourly_rollups.net_rx_bytes + excluded.net_rx_bytes,
+                                    net_tx_bytes = hourly_rollups.net_tx_bytes + excluded.net_tx_bytes,
+                                    blk_read_bytes = hourly_rollups.blk_read_bytes + excluded.blk_read_bytes,
+                                    blk_write_bytes = hourly_rollups.blk_write_bytes + excluded.blk_write_bytes,
+                                    storage_byte_seconds = hourly_rollups.storage_byte_seconds + excluded.storage_byte_seconds,
+                                    storage_seconds = hourly_rollups.storage_seconds + excluded.storage_seconds,
+                                    counter_resets = hourly_rollups.counter_resets + excluded.counter_resets
+                                """,
+                                (cid, oid),
+                            )
+                            conn.execute("DELETE FROM hourly_rollups WHERE container_id = ?", (oid,))
                             if oid != old_id:
                                 conn.execute("DELETE FROM containers WHERE id = ?", (oid,))
 
@@ -523,12 +566,79 @@ class DockerMonitor:
                         uptime_seconds,
                     )
                 )
+                # Compute incremental O(1) hourly rollup delta against previous sample
+                prev_m = last_metric_map.get(cid)
+                r_mon_s = 0
+                r_gap_s = 0
+                r_gap_c = 0
+                r_run_s = 0
+                r_cpu_ns = 0
+                r_peak_cpu = float(cpu_percent) if (status == "running" and cpu_percent is not None) else 0.0
+                r_ram_bs = 0.0
+                r_rx = 0
+                r_tx = 0
+                r_br = 0
+                r_bw = 0
+                r_st_bs = 0.0
+                r_st_s = 0
+                r_resets = 0
+
+                if prev_m is not None:
+                    dt = now_ts - int(prev_m["timestamp"])
+                    if dt > max_gap:
+                        r_gap_s = dt
+                        r_gap_c = 1
+                    elif dt > 0:
+                        r_mon_s = dt
+                        if status != "deleted":
+                            r_st_bs = ((float(prev_m.get("storage_bytes") or 0) + float(storage_bytes or 0)) / 2.0) * dt
+                            r_st_s = dt
+                        if status == "running":
+                            r_run_s = dt
+                            same_boot = (
+                                prev_m.get("status") == "running"
+                                and prev_m.get("started_at") is not None
+                                and prev_m.get("started_at") == started_at_str
+                            )
+                            if cpu_total_ns is not None:
+                                p_cpu = int(prev_m["cpu_total_ns"]) if prev_m.get("cpu_total_ns") is not None else None
+                                if same_boot and p_cpu is not None and cpu_total_ns >= p_cpu:
+                                    r_cpu_ns = cpu_total_ns - p_cpu
+                                else:
+                                    if same_boot and p_cpu is not None and cpu_total_ns < p_cpu:
+                                        r_resets = 1
+                                    r_cpu_ns = cpu_total_ns
+                            if mem_bytes is not None:
+                                avg_m = (
+                                    (float(prev_m["memory_bytes"]) + float(mem_bytes)) / 2.0
+                                    if (prev_m.get("status") == "running" and prev_m.get("memory_bytes") is not None)
+                                    else float(mem_bytes)
+                                )
+                                r_ram_bs = avg_m * dt
+                            r_rx = (net_rx - int(prev_m.get("net_rx_bytes") or 0)) if (same_boot and net_rx >= int(prev_m.get("net_rx_bytes") or 0)) else net_rx
+                            r_tx = (net_tx - int(prev_m.get("net_tx_bytes") or 0)) if (same_boot and net_tx >= int(prev_m.get("net_tx_bytes") or 0)) else net_tx
+                            r_br = (blk_read - int(prev_m.get("blk_read_bytes") or 0)) if (same_boot and blk_read >= int(prev_m.get("blk_read_bytes") or 0)) else blk_read
+                            r_bw = (blk_write - int(prev_m.get("blk_write_bytes") or 0)) if (same_boot and blk_write >= int(prev_m.get("blk_write_bytes") or 0)) else blk_write
+
+                rollup_batch.append(
+                    (
+                        cid, hour_ts, 1, r_mon_s, r_gap_s, r_gap_c, r_run_s, r_cpu_ns, r_peak_cpu,
+                        r_ram_bs, r_rx, r_tx, r_br, r_bw, r_st_bs, r_st_s, r_resets,
+                    )
+                )
+
                 last_metric_map[cid] = {
                     "container_id": cid,
                     "timestamp": now_ts,
+                    "status": status,
+                    "started_at": started_at_str,
                     "cpu_total_ns": cpu_total_ns,
+                    "memory_bytes": mem_bytes,
                     "net_rx_bytes": net_rx,
                     "net_tx_bytes": net_tx,
+                    "blk_read_bytes": blk_read,
+                    "blk_write_bytes": blk_write,
+                    "storage_bytes": storage_bytes,
                 }
                 polled_count += 1
 
@@ -543,6 +653,34 @@ class DockerMonitor:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     metrics_batch,
+                )
+            if rollup_batch:
+                conn.executemany(
+                    """
+                    INSERT INTO hourly_rollups (
+                        container_id, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
+                        runtime_seconds, cpu_ns_total, peak_cpu_percent, ram_byte_seconds,
+                        net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
+                        storage_byte_seconds, storage_seconds, counter_resets
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(container_id, hour_ts) DO UPDATE SET
+                        sample_count = hourly_rollups.sample_count + excluded.sample_count,
+                        monitored_seconds = hourly_rollups.monitored_seconds + excluded.monitored_seconds,
+                        gap_seconds = hourly_rollups.gap_seconds + excluded.gap_seconds,
+                        gap_count = hourly_rollups.gap_count + excluded.gap_count,
+                        runtime_seconds = hourly_rollups.runtime_seconds + excluded.runtime_seconds,
+                        cpu_ns_total = hourly_rollups.cpu_ns_total + excluded.cpu_ns_total,
+                        peak_cpu_percent = MAX(hourly_rollups.peak_cpu_percent, excluded.peak_cpu_percent),
+                        ram_byte_seconds = hourly_rollups.ram_byte_seconds + excluded.ram_byte_seconds,
+                        net_rx_bytes = hourly_rollups.net_rx_bytes + excluded.net_rx_bytes,
+                        net_tx_bytes = hourly_rollups.net_tx_bytes + excluded.net_tx_bytes,
+                        blk_read_bytes = hourly_rollups.blk_read_bytes + excluded.blk_read_bytes,
+                        blk_write_bytes = hourly_rollups.blk_write_bytes + excluded.blk_write_bytes,
+                        storage_byte_seconds = hourly_rollups.storage_byte_seconds + excluded.storage_byte_seconds,
+                        storage_seconds = hourly_rollups.storage_seconds + excluded.storage_seconds,
+                        counter_resets = hourly_rollups.counter_resets + excluded.counter_resets
+                    """,
+                    rollup_batch,
                 )
             if events_batch:
                 conn.executemany(
