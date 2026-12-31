@@ -340,6 +340,8 @@ def v1_list_containers():
     now_ts = int(time.time())
     latest_map = get_latest_metrics_map(db_path=db_path)
     recent_costs = calculate_all_containers_cost(now_ts - 86400, now_ts, db_path=db_path)
+    min_first_seen = min((int(c.get("first_seen") or 0) for c in page_items), default=now_ts)
+    lifetime_costs = calculate_all_containers_cost(min_first_seen, now_ts, db_path=db_path) if page_items else {"containers": {}}
 
     items = []
     for c in page_items:
@@ -352,7 +354,7 @@ def v1_list_containers():
             if ms > 0 and c["status"] != "deleted"
             else 0.0
         )
-        lifetime = calculate_container_cost(cid, int(c.get("first_seen") or 0), now_ts, db_path=db_path) or {}
+        lifetime = lifetime_costs["containers"].get(cid) or {}
         items.append(
             {
                 "container_id": cid,
@@ -713,6 +715,8 @@ def v1_customer_overview(customer_id: str):
 
     now_ts = int(time.time())
     recent_costs = calculate_all_containers_cost(now_ts - 86400, now_ts, db_path=db_path)
+    min_first_seen = min((int(c.get("first_seen") or 0) for c in containers), default=now_ts)
+    lifetime_costs = calculate_all_containers_cost(min_first_seen, now_ts, db_path=db_path)
 
     est_monthly_total = 0.0
     lifetime_total = 0.0
@@ -727,7 +731,7 @@ def v1_customer_overview(customer_id: str):
             else 0.0
         )
         est_monthly_total += est_mo
-        lt = calculate_container_cost(cid, int(c.get("first_seen") or 0), now_ts, db_path=db_path) or {}
+        lt = lifetime_costs["containers"].get(cid) or {}
         lt_cost = float(lt.get("total_expense_raw", lt.get("total_expense", 0.0)))
         lifetime_total += lt_cost
         apps.append(

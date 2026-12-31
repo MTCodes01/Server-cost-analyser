@@ -1,5 +1,6 @@
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
@@ -109,6 +110,83 @@ def create_app(
         monitor.start()
 
     dashboard_cache: Dict[str, Any] = {"ts": 0.0, "payload": None}
+    dashboard_lock = threading.Lock()
+
+    def _compute_dashboard_payload() -> Dict[str, Any]:
+        now_ts = int(time.time())
+        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        month_start_ts = int(now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+        containers = get_all_containers(db_path=db_path)
+        latest_metrics = get_latest_metrics_map(db_path=db_path)
+        heartbeat = get_latest_heartbeat(db_path=db_path)
+
+        lookback_start = now_ts - 86400
+        recent_costs = calculate_all_containers_cost(lookback_start, now_ts, db_path=db_path)
+        mtd_costs = (
+            recent_costs
+            if month_start_ts == lookback_start
+            else calculate_all_containers_cost(month_start_ts, now_ts, db_path=db_path)
+        )
+
+        rows = []
+        total_est_monthly = 0.0
+        for c in containers:
+            cid = c["id"]
+            latest = latest_metrics.get(cid) or {}
+            rc = recent_costs["containers"].get(cid) or {}
+            mtd = mtd_costs["containers"].get(cid) or {}
+
+            monitored_s = int(rc.get("monitored_seconds", 0))
+            if monitored_s > 0 and c["status"] != "deleted":
+                est_monthly = round((float(rc.get("total_expense_raw", 0.0)) / monitored_s) * SECONDS_PER_MONTH, 2)
+            else:
+                est_monthly = 0.0
+
+            total_est_monthly += est_monthly
+            rows.append(
+                {
+                    "id": cid,
+                    "short_id": c["short_id"],
+                    "name": c["name"],
+                    "image": c["image"],
+                    "status": c["status"],
+                    "cpu_percent": round(float(latest["cpu_percent"]), 2)
+                    if latest.get("cpu_percent") is not None and c["status"] == "running"
+                    else None,
+                    "memory_gb": round(float(latest["memory_bytes"]) / (1024.0 ** 3), 3)
+                    if latest.get("memory_bytes") is not None and c["status"] == "running"
+                    else None,
+                    "mtd_cost": round(float(mtd.get("total_expense", 0.0)), 2),
+                    "estimated_monthly_cost": est_monthly,
+                }
+            )
+
+        running_count = sum(1 for c in containers if c["status"] == "running")
+        active_for_ranking = [r for r in rows if r["status"] != "deleted"]
+        most_expensive = max(active_for_ranking, key=lambda x: x["estimated_monthly_cost"], default=None)
+        least_expensive = min(active_for_ranking, key=lambda x: x["estimated_monthly_cost"], default=None)
+
+        return {
+            "total_containers": len(containers),
+            "running_containers": running_count,
+            "total_server_expense_mtd": mtd_costs["total_server_expense"],
+            "estimated_monthly_expense": round(total_est_monthly, 2),
+            "most_expensive": most_expensive,
+            "least_expensive": least_expensive,
+            "containers": rows,
+            "heartbeat": heartbeat,
+        }
+
+    if start_monitor:
+        def _warm_cache():
+            try:
+                with dashboard_lock:
+                    dashboard_cache["payload"] = _compute_dashboard_payload()
+                    dashboard_cache["ts"] = time.monotonic()
+            except Exception:
+                pass
+        threading.Thread(target=_warm_cache, name="dashboard-warmup", daemon=True).start()
 
     @app.context_processor
     def inject_security_context():
@@ -232,75 +310,17 @@ def create_app(
     @login_required
     def api_dashboard():
         now_mono = time.monotonic()
-        if dashboard_cache["payload"] is not None and (now_mono - dashboard_cache["ts"]) < 20.0:
+        if dashboard_cache["payload"] is not None and (now_mono - dashboard_cache["ts"]) < 30.0:
             return jsonify(dashboard_cache["payload"])
 
-        now_ts = int(time.time())
-        now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
-        month_start_ts = int(now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
-
-        containers = get_all_containers(db_path=db_path)
-        latest_metrics = get_latest_metrics_map(db_path=db_path)
-        heartbeat = get_latest_heartbeat(db_path=db_path)
-
-        # Month-to-date actual server & container expenses
-        mtd_costs = calculate_all_containers_cost(month_start_ts, now_ts, db_path=db_path)
-
-        # Recent 24h window for estimating monthly run-rate
-        lookback_start = now_ts - 86400
-        recent_costs = calculate_all_containers_cost(lookback_start, now_ts, db_path=db_path)
-
-        rows = []
-        total_est_monthly = 0.0
-        for c in containers:
-            cid = c["id"]
-            latest = latest_metrics.get(cid) or {}
-            rc = recent_costs["containers"].get(cid) or {}
-            mtd = mtd_costs["containers"].get(cid) or {}
-
-            monitored_s = int(rc.get("monitored_seconds", 0))
-            if monitored_s > 0 and c["status"] != "deleted":
-                est_monthly = round((float(rc.get("total_expense_raw", 0.0)) / monitored_s) * SECONDS_PER_MONTH, 2)
-            else:
-                est_monthly = 0.0
-
-            total_est_monthly += est_monthly
-            rows.append(
-                {
-                    "id": cid,
-                    "short_id": c["short_id"],
-                    "name": c["name"],
-                    "image": c["image"],
-                    "status": c["status"],
-                    "cpu_percent": round(float(latest["cpu_percent"]), 2)
-                    if latest.get("cpu_percent") is not None and c["status"] == "running"
-                    else None,
-                    "memory_gb": round(float(latest["memory_bytes"]) / (1024.0 ** 3), 3)
-                    if latest.get("memory_bytes") is not None and c["status"] == "running"
-                    else None,
-                    "mtd_cost": round(float(mtd.get("total_expense", 0.0)), 2),
-                    "estimated_monthly_cost": est_monthly,
-                }
-            )
-
-        running_count = sum(1 for c in containers if c["status"] == "running")
-        active_for_ranking = [r for r in rows if r["status"] != "deleted"]
-        most_expensive = max(active_for_ranking, key=lambda x: x["estimated_monthly_cost"], default=None)
-        least_expensive = min(active_for_ranking, key=lambda x: x["estimated_monthly_cost"], default=None)
-
-        payload = {
-            "total_containers": len(containers),
-            "running_containers": running_count,
-            "total_server_expense_mtd": mtd_costs["total_server_expense"],
-            "estimated_monthly_expense": round(total_est_monthly, 2),
-            "most_expensive": most_expensive,
-            "least_expensive": least_expensive,
-            "containers": rows,
-            "heartbeat": heartbeat,
-        }
-        dashboard_cache["ts"] = time.monotonic()
-        dashboard_cache["payload"] = payload
-        return jsonify(payload)
+        with dashboard_lock:
+            now_mono = time.monotonic()
+            if dashboard_cache["payload"] is not None and (now_mono - dashboard_cache["ts"]) < 30.0:
+                return jsonify(dashboard_cache["payload"])
+            payload = _compute_dashboard_payload()
+            dashboard_cache["ts"] = time.monotonic()
+            dashboard_cache["payload"] = payload
+            return jsonify(payload)
 
     @app.route("/api/calculate")
     @login_required

@@ -3,7 +3,7 @@ from typing import Any, Dict, List, Optional
 from config import DB_PATH, GAP_MULTIPLIER
 from database import (
     get_all_containers,
-    get_all_metrics_in_range,
+    get_all_metrics_tuples_in_range,
     get_container_events,
     get_container_metrics,
     get_settings,
@@ -177,6 +177,142 @@ def _integrate_container_samples(
     }
 
 
+def _integrate_container_tuples(
+    samples: List[tuple],
+    max_gap_seconds: int,
+) -> Dict[str, Any]:
+    """
+    Fast tuple-based version of _integrate_container_samples.
+    Tuple indices:
+      1: timestamp, 2: status, 3: started_at, 4: cpu_percent, 5: cpu_total_ns,
+      6: memory_bytes, 7: net_rx_bytes, 8: net_tx_bytes,
+      9: blk_read_bytes, 10: blk_write_bytes, 11: storage_bytes
+    """
+    if not samples:
+        return _integrate_container_samples([], max_gap_seconds)
+
+    monitored_seconds = 0
+    gap_seconds = 0
+    gap_count = 0
+    runtime_seconds = 0
+    cpu_ns_total = 0
+    ram_byte_seconds = 0.0
+    storage_byte_seconds = 0.0
+    storage_seconds = 0
+    net_rx_total = 0
+    net_tx_total = 0
+    blk_read_total = 0
+    blk_write_total = 0
+    counter_resets = 0
+
+    peak_cpu_percent = 0.0
+    for s in samples:
+        if s[2] == "running" and s[4] is not None:
+            cp = float(s[4])
+            if cp > peak_cpu_percent:
+                peak_cpu_percent = cp
+
+    for i in range(1, len(samples)):
+        prev = samples[i - 1]
+        curr = samples[i]
+        dt = int(curr[1]) - int(prev[1])
+        if dt <= 0:
+            continue
+
+        if dt > max_gap_seconds:
+            gap_seconds += dt
+            gap_count += 1
+            continue
+
+        monitored_seconds += dt
+
+        if curr[2] != "deleted":
+            prev_st = float(prev[11] or 0)
+            curr_st = float(curr[11] or 0)
+            storage_byte_seconds += ((prev_st + curr_st) / 2.0) * dt
+            storage_seconds += dt
+
+        if curr[2] == "running":
+            runtime_seconds += dt
+
+            same_boot = (
+                prev[2] == "running"
+                and prev[3] is not None
+                and prev[3] == curr[3]
+            )
+
+            if curr[5] is not None:
+                curr_cpu = int(curr[5])
+                prev_cpu = int(prev[5]) if prev[5] is not None else None
+                if same_boot and prev_cpu is not None and curr_cpu >= prev_cpu:
+                    cpu_ns_total += curr_cpu - prev_cpu
+                else:
+                    if same_boot and prev_cpu is not None and curr_cpu < prev_cpu:
+                        counter_resets += 1
+                    cpu_ns_total += curr_cpu
+
+            curr_mem = curr[6]
+            prev_mem = prev[6]
+            if curr_mem is not None:
+                if prev[2] == "running" and prev_mem is not None:
+                    avg_mem = (float(prev_mem) + float(curr_mem)) / 2.0
+                else:
+                    avg_mem = float(curr_mem)
+                ram_byte_seconds += avg_mem * dt
+
+            for idx, acc in ((7, 0), (8, 1), (9, 2), (10, 3)):
+                curr_val = int(curr[idx] or 0)
+                prev_val = int(prev[idx] or 0)
+                delta = (curr_val - prev_val) if (same_boot and curr_val >= prev_val) else curr_val
+                if acc == 0:
+                    net_rx_total += delta
+                elif acc == 1:
+                    net_tx_total += delta
+                elif acc == 2:
+                    blk_read_total += delta
+                else:
+                    blk_write_total += delta
+
+    cpu_core_hours = cpu_ns_total / (1_000_000_000.0 * SECONDS_PER_HOUR)
+    avg_cpu_percent = (
+        (cpu_ns_total / 1_000_000_000.0) / float(runtime_seconds) * 100.0
+        if runtime_seconds > 0
+        else 0.0
+    )
+    ram_gb_hours = ram_byte_seconds / (BYTES_PER_GB * SECONDS_PER_HOUR)
+    avg_ram_gb = (
+        (ram_byte_seconds / float(runtime_seconds)) / BYTES_PER_GB
+        if runtime_seconds > 0
+        else 0.0
+    )
+    storage_gb_months = storage_byte_seconds / (BYTES_PER_GB * SECONDS_PER_MONTH)
+    avg_storage_gb = (
+        (storage_byte_seconds / float(storage_seconds)) / BYTES_PER_GB
+        if storage_seconds > 0
+        else float(samples[-1][11] or 0) / BYTES_PER_GB
+    )
+
+    return {
+        "sample_count": len(samples),
+        "monitored_seconds": monitored_seconds,
+        "gap_seconds": gap_seconds,
+        "gap_count": gap_count,
+        "runtime_seconds": runtime_seconds,
+        "cpu_core_hours": cpu_core_hours,
+        "avg_cpu_percent": avg_cpu_percent,
+        "peak_cpu_percent": peak_cpu_percent,
+        "ram_gb_hours": ram_gb_hours,
+        "avg_ram_gb": avg_ram_gb,
+        "net_rx_gb": net_rx_total / BYTES_PER_GB,
+        "net_tx_gb": net_tx_total / BYTES_PER_GB,
+        "blk_read_gb": blk_read_total / BYTES_PER_GB,
+        "blk_write_gb": blk_write_total / BYTES_PER_GB,
+        "storage_gb_months": storage_gb_months,
+        "avg_storage_gb": avg_storage_gb,
+        "counter_resets": counter_resets,
+    }
+
+
 def _compute_share(
     usage: Dict[str, Any],
     total_cpu_ch: float,
@@ -214,13 +350,13 @@ def calculate_all_containers_cost(
     max_gap = max(120, int(poll_interval * GAP_MULTIPLIER))
 
     containers = get_all_containers(db_path)
-    metrics_by_cid = get_all_metrics_in_range(start_ts, end_ts, db_path)
+    metrics_by_cid = get_all_metrics_tuples_in_range(start_ts, end_ts, db_path)
 
     usage_by_cid: Dict[str, Dict[str, Any]] = {}
     for c in containers:
         cid = c["id"]
         samples = metrics_by_cid.get(cid, [])
-        usage_by_cid[cid] = _integrate_container_samples(samples, max_gap)
+        usage_by_cid[cid] = _integrate_container_tuples(samples, max_gap)
 
     total_cpu_ch = sum(u["cpu_core_hours"] for u in usage_by_cid.values())
     total_ram_gbh = sum(u["ram_gb_hours"] for u in usage_by_cid.values())
@@ -402,19 +538,19 @@ def calculate_group_containers_cost(
     settings = get_settings(db_path)
     poll_interval = float(settings.get("poll_interval_seconds", 30.0))
     max_gap = max(120, int(poll_interval * GAP_MULTIPLIER))
-    metrics_by_cid = get_all_metrics_in_range(start_ts, end_ts, db_path)
+    metrics_by_cid = get_all_metrics_tuples_in_range(start_ts, end_ts, db_path)
 
     monitored_intervals: List[tuple] = []
     running_intervals: List[tuple] = []
     for m in members:
         samples = metrics_by_cid.get(m["container_id"], [])
         for i in range(1, len(samples)):
-            t0 = int(samples[i - 1]["timestamp"])
-            t1 = int(samples[i]["timestamp"])
+            t0 = int(samples[i - 1][1])
+            t1 = int(samples[i][1])
             dt = t1 - t0
             if 0 < dt <= max_gap:
                 monitored_intervals.append((t0, t1))
-                if samples[i].get("status") == "running":
+                if samples[i][2] == "running":
                     running_intervals.append((t0, t1))
 
     union_monitored_s = _union_interval_seconds(monitored_intervals)

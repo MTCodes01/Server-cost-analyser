@@ -23,6 +23,8 @@ def get_connection(db_path: str = DB_PATH):
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=10000;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-8000;")
         yield conn
         conn.commit()
     except Exception:
@@ -308,19 +310,17 @@ def get_container(container_id: str, db_path: str = DB_PATH) -> Optional[Dict[st
 
 
 def get_latest_metrics_map(db_path: str = DB_PATH) -> Dict[str, Dict[str, Any]]:
-    """Return the most recent metric row for every container."""
+    """Return the most recent metric row for every container using primary-key MAX(id) lookup."""
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT m.*
             FROM metrics m
             INNER JOIN (
-                SELECT container_id, MAX(timestamp) AS max_ts
+                SELECT MAX(id) AS max_id
                 FROM metrics
                 GROUP BY container_id
-            ) latest
-            ON m.container_id = latest.container_id AND m.timestamp = latest.max_ts
-            GROUP BY m.container_id
+            ) latest ON m.id = latest.max_id
             """
         ).fetchall()
         return {r["container_id"]: dict(r) for r in rows}
@@ -367,6 +367,37 @@ def get_all_metrics_in_range(
     for row in rows:
         d = dict(row)
         grouped.setdefault(d["container_id"], []).append(d)
+    return grouped
+
+
+def get_all_metrics_tuples_in_range(
+    start_ts: int,
+    end_ts: int,
+    db_path: str = DB_PATH,
+) -> Dict[str, List[tuple]]:
+    """
+    Fast tuple-based range query avoiding dict() allocation overhead for large metric scans.
+    Tuple layout:
+      0: container_id, 1: timestamp, 2: status, 3: started_at, 4: cpu_percent,
+      5: cpu_total_ns, 6: memory_bytes, 7: net_rx_bytes, 8: net_tx_bytes,
+      9: blk_read_bytes, 10: blk_write_bytes, 11: storage_bytes
+    """
+    with get_connection(db_path) as conn:
+        conn.row_factory = None
+        rows = conn.execute(
+            """
+            SELECT container_id, timestamp, status, started_at, cpu_percent,
+                   cpu_total_ns, memory_bytes, net_rx_bytes, net_tx_bytes,
+                   blk_read_bytes, blk_write_bytes, storage_bytes
+            FROM metrics
+            WHERE timestamp >= ? AND timestamp <= ?
+            ORDER BY container_id ASC, timestamp ASC
+            """,
+            (int(start_ts), int(end_ts)),
+        ).fetchall()
+    grouped: Dict[str, List[tuple]] = {}
+    for row in rows:
+        grouped.setdefault(row[0], []).append(row)
     return grouped
 
 
