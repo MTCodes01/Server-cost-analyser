@@ -180,6 +180,67 @@ def init_db(db_path: str = DB_PATH) -> None:
                 (key, float(default_val), now),
             )
 
+    consolidate_duplicate_names(db_path)
+
+
+def consolidate_duplicate_names(db_path: str = DB_PATH) -> int:
+    """
+    Merge historical DELETED container rows into the single active (or latest) container
+    with the same name, preserving all metrics, events, and customer mappings.
+    Only merges when fewer than 2 non-deleted containers share that name.
+    Returns number of duplicate container rows merged.
+    """
+    merged_count = 0
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM containers ORDER BY last_seen DESC, first_seen ASC"
+        ).fetchall()
+        by_name: Dict[str, List[Dict[str, Any]]] = {}
+        for r in rows:
+            d = dict(r)
+            by_name.setdefault(d["name"], []).append(d)
+
+        for name, group in by_name.items():
+            if len(group) <= 1:
+                continue
+            live = [c for c in group if c["status"] != "deleted"]
+            if len(live) >= 2:
+                # 2 or more live containers share this name -> keep tracked by container ID
+                continue
+
+            primary = live[0] if live else group[0]
+            primary_id = primary["id"]
+            min_first_seen = min(int(c["first_seen"]) for c in group if c.get("first_seen") is not None)
+            cust_id = next((c["customer_id"] for c in group if c.get("customer_id")), None)
+            acct_id = next((c["hosting_account_id"] for c in group if c.get("hosting_account_id")), None)
+            app_name = next((c["application_name"] for c in group if c.get("application_name")), None)
+            svc_id = next((c["service_identifier"] for c in group if c.get("service_identifier")), None)
+
+            for other in group:
+                oid = other["id"]
+                if oid == primary_id:
+                    continue
+                if other["status"] != "deleted":
+                    continue
+                conn.execute("UPDATE metrics SET container_id = ? WHERE container_id = ?", (primary_id, oid))
+                conn.execute("UPDATE container_events SET container_id = ? WHERE container_id = ?", (primary_id, oid))
+                conn.execute("DELETE FROM containers WHERE id = ?", (oid,))
+                merged_count += 1
+
+            conn.execute(
+                """
+                UPDATE containers
+                SET first_seen = ?,
+                    customer_id = COALESCE(customer_id, ?),
+                    hosting_account_id = COALESCE(hosting_account_id, ?),
+                    application_name = COALESCE(application_name, ?),
+                    service_identifier = COALESCE(service_identifier, ?)
+                WHERE id = ?
+                """,
+                (min_first_seen, cust_id, acct_id, app_name, svc_id, primary_id),
+            )
+    return merged_count
+
 
 def get_settings(db_path: str = DB_PATH) -> Dict[str, float]:
     """Return all cost & monitoring settings as a dictionary."""

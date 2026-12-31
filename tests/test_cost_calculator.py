@@ -528,6 +528,31 @@ class CostTrackerTests(unittest.TestCase):
         self.assertIn(id_1, all_c)
         self.assertIn(id_2, all_c)
 
+    def test_consolidate_existing_deleted_duplicates_on_init(self):
+        from database import consolidate_duplicate_names
+
+        old1 = "77" * 32
+        old2 = "88" * 32
+        live = "99" * 32
+        self._insert_container(old1, "ceal-frontend", status="deleted", first_seen=1000, deleted_at=1500)
+        self._insert_container(old2, "ceal-frontend", status="deleted", first_seen=1500, deleted_at=2000)
+        self._insert_container(live, "ceal-frontend", status="running", first_seen=2000)
+        self._insert_metric(old1, 1200, cpu_total_ns=100)
+        self._insert_metric(old2, 1700, cpu_total_ns=200)
+        self._insert_metric(live, 2200, cpu_total_ns=300)
+
+        merged = consolidate_duplicate_names(self.db_path)
+        self.assertEqual(merged, 2)
+
+        all_c = get_all_containers(self.db_path)
+        self.assertEqual(len(all_c), 1)
+        self.assertEqual(all_c[0]["id"], live)
+        self.assertEqual(all_c[0]["first_seen"], 1000)
+
+        with get_connection(self.db_path) as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM metrics WHERE container_id = ?", (live,)).fetchone()[0]
+            self.assertEqual(cnt, 3)
+
     def test_monitor_poll_once_handles_list_attrs_shape(self):
         fake_container = MagicMock()
         fake_container.id = "e1" * 32
