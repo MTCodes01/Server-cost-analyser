@@ -479,8 +479,10 @@ func (s *Store) GetLatestMetricsMap() (map[string]Metric, error) {
 	rows, err := s.DB.Query(`
 		SELECT m.id, m.container_id, m.timestamp, m.status, m.started_at, m.restart_count,
 		       m.cpu_percent, m.cpu_total_ns, m.memory_bytes, m.memory_limit_bytes,
-		       m.net_rx_bytes, m.net_tx_bytes, m.blk_read_bytes, m.blk_write_bytes,
-		       m.storage_bytes, m.writable_bytes, m.volume_bytes, m.uptime_seconds
+		       COALESCE(m.net_rx_bytes, 0), COALESCE(m.net_tx_bytes, 0),
+		       COALESCE(m.blk_read_bytes, 0), COALESCE(m.blk_write_bytes, 0),
+		       COALESCE(m.storage_bytes, 0), COALESCE(m.writable_bytes, 0),
+		       COALESCE(m.volume_bytes, 0), COALESCE(m.uptime_seconds, 0)
 		FROM metrics m
 		INNER JOIN (SELECT MAX(id) AS max_id FROM metrics GROUP BY container_id) latest
 		ON m.id = latest.max_id
@@ -517,8 +519,10 @@ func (s *Store) GetMetricsInRangeByContainer(startTS, endTS int64) (map[string][
 	rows, err := s.DB.Query(`
 		SELECT id, container_id, timestamp, status, started_at, restart_count,
 		       cpu_percent, cpu_total_ns, memory_bytes, memory_limit_bytes,
-		       net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
-		       storage_bytes, writable_bytes, volume_bytes, uptime_seconds
+		       COALESCE(net_rx_bytes, 0), COALESCE(net_tx_bytes, 0),
+		       COALESCE(blk_read_bytes, 0), COALESCE(blk_write_bytes, 0),
+		       COALESCE(storage_bytes, 0), COALESCE(writable_bytes, 0),
+		       COALESCE(volume_bytes, 0), COALESCE(uptime_seconds, 0)
 		FROM metrics
 		WHERE timestamp >= ? AND timestamp <= ?
 		ORDER BY container_id ASC, timestamp ASC
@@ -554,8 +558,10 @@ func (s *Store) GetContainerMetrics(cid string, startTS, endTS int64) ([]Metric,
 	rows, err := s.DB.Query(`
 		SELECT id, container_id, timestamp, status, started_at, restart_count,
 		       cpu_percent, cpu_total_ns, memory_bytes, memory_limit_bytes,
-		       net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
-		       storage_bytes, writable_bytes, volume_bytes, uptime_seconds
+		       COALESCE(net_rx_bytes, 0), COALESCE(net_tx_bytes, 0),
+		       COALESCE(blk_read_bytes, 0), COALESCE(blk_write_bytes, 0),
+		       COALESCE(storage_bytes, 0), COALESCE(writable_bytes, 0),
+		       COALESCE(volume_bytes, 0), COALESCE(uptime_seconds, 0)
 		FROM metrics
 		WHERE container_id = ? AND timestamp >= ? AND timestamp <= ?
 		ORDER BY timestamp ASC

@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"server-cost-analyser/internal/auth"
@@ -284,13 +283,7 @@ func getHostInfo() map[string]any {
 			}
 		}
 	}
-	var stat syscall.Statfs_t
-	var totalDisk, usedDisk, availDisk float64
-	if err := syscall.Statfs("/", &stat); err == nil {
-		totalDisk = float64(stat.Blocks*uint64(stat.Bsize)) / cost.BytesPerGB
-		availDisk = float64(stat.Bavail*uint64(stat.Bsize)) / cost.BytesPerGB
-		usedDisk = totalDisk - availDisk
-	}
+	totalDisk, usedDisk, availDisk := getDiskUsage()
 	return map[string]any{
 		"server_id": hostname,
 		"status":    "online",

@@ -25,6 +25,7 @@ type DockerMonitor struct {
 	lastDFAt           time.Time
 	sizeRwCache        map[string]int64
 	lastSizeAt         time.Time
+	inspectMu          sync.RWMutex
 	inspectCache       map[string]dockerInspect
 	lastInspectRefresh time.Time
 	lastMetricCache    map[string]db.Metric
@@ -308,14 +309,18 @@ func (m *DockerMonitor) PollOnce() int {
 				stateStr := strings.ToLower(c.State)
 				writable := sizeRwMap[cid]
 				var volBytes int64
+				m.inspectMu.RLock()
 				insp, hasInsp := m.inspectCache[cid]
+				m.inspectMu.RUnlock()
 
 				if stateStr == "" || stateStr == "running" || stateStr == "restarting" {
 					if !hasInsp || refreshAllInspect || strings.ToLower(insp.State.Status) != stateStr {
 						var fresh dockerInspect
 						if err := m.dockerGet("/containers/"+cid+"/json", &fresh); err == nil {
 							insp = fresh
+							m.inspectMu.Lock()
 							m.inspectCache[cid] = fresh
+							m.inspectMu.Unlock()
 						}
 					}
 					for _, mt := range insp.Mounts {
