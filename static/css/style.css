@@ -214,6 +214,15 @@ th, td {
     text-align: left;
     padding: 11px 12px;
     border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+}
+
+.container-meta {
+    max-width: 20vw;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 11px;
 }
 
 th {

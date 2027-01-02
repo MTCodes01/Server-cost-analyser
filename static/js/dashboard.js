@@ -66,7 +66,7 @@ function renderContainersTable() {
             <tr class="clickable-row" onclick="window.location='/container/${encodeURIComponent(c.id)}'">
                 <td>
                     <strong>${escapeHtml(c.name)}</strong>
-                    <div class="muted mono" style="font-size:11px;">${escapeHtml(c.short_id)} · ${escapeHtml(c.image || "")}</div>
+                    <div class="muted mono container-meta" title="${escapeHtml(c.short_id)} · ${escapeHtml(c.image || "")}">${escapeHtml(c.short_id)} · ${escapeHtml(c.image || "")}</div>
                 </td>
                 <td>${statusBadge(c.status)}</td>
                 <td>${cpu}</td>
