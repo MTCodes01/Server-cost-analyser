@@ -580,5 +580,6 @@ def create_app(
 
 
 if __name__ == "__main__":
-    application = create_app(start_monitor=True)
+    start_mon = os.environ.get("START_MONITOR", "true").lower() in ("1", "true", "yes")
+    application = create_app(start_monitor=start_mon)
     application.run(host=HOST, port=PORT, debug=False, use_reloader=False)

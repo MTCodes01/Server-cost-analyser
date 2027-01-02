@@ -2,13 +2,12 @@
 
 A lightweight, self-hosted web application that monitors Docker containers on your Debian server, calculates time-weighted hosting expenses, and provides a secure, read-only `/api/v1` REST API for integrating with an external hosting platform.
 
-## Stack
+## Stack & Architecture
 
-- **Backend**: Python + Flask + `bcrypt`
-- **Docker Integration**: Docker SDK for Python (read-only socket mount)
-- **Database**: SQLite (WAL mode, single background monitor thread)
-- **Frontend**: Vanilla HTML, CSS, JavaScript + Chart.js + Swagger UI
-- **Deployment**: Docker Compose
+- **Background Collector (`cost-agent`)**: Ultra-lightweight Python agent (`agent.py`, `mem_limit: 96m`, `cpus: 0.25`) with read-only Docker socket access (`/var/run/docker.sock:ro`). Uses Beszel-style `stream=0&one-shot=1` snapshots and writes metrics + incremental `hourly_rollups` to SQLite (WAL mode).
+- **Web & External API (`cost-tracker`)**: Python + Flask + `bcrypt` (`START_MONITOR=false`, `mem_limit: 256m`). Has **no Docker socket access** and stays idle at ~0% CPU until you open the web UI or call `/api/v1/*`.
+- **Database**: SQLite (WAL mode, shared `./data:/app/data` volume).
+- **Frontend**: Vanilla HTML, CSS, JavaScript + Chart.js + Swagger UI.
 
 ## Quick Start on Debian
 

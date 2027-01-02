@@ -1,26 +1,47 @@
 services:
+  cost-agent:
+    build: .
+    container_name: docker-cost-agent
+    command: ["python", "agent.py"]
+    restart: unless-stopped
+    mem_limit: 96m
+    cpus: 0.25
+    pids_limit: 32
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      # Read-only Docker socket access (only the tiny agent touches Docker)
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./data:/app/data
+    environment:
+      - DATA_DIR=/app/data
+      - POLL_INTERVAL=${POLL_INTERVAL:-30}
+
   cost-tracker:
     build: .
     container_name: docker-cost-tracker
     restart: unless-stopped
-    mem_limit: 512m
+    depends_on:
+      - cost-agent
+    mem_limit: 256m
     cpus: 0.50
-    pids_limit: 64
+    pids_limit: 48
     logging:
       driver: "json-file"
       options:
         max-size: "10m"
         max-file: "3"
     ports:
-      - "5050:5050"
+      - "${PORT:-5050}:5050"
     volumes:
-      # Read-only Docker socket access (never exposes Docker publicly, never modifies containers)
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      # Persistent SQLite database
+      # Shares SQLite WAL database; does not need Docker socket access
       - ./data:/app/data
     environment:
       - DATA_DIR=/app/data
-      - POLL_INTERVAL=${POLL_INTERVAL:-30}
+      - START_MONITOR=false
       - PORT=${PORT:-5050}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
