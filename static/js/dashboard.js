@@ -49,12 +49,20 @@ function updateSortHeaders() {
             if (indicator) indicator.textContent = "↕";
         }
     });
+    const mobileSelect = document.getElementById("mobile-sort-select");
+    const mobileDir = document.getElementById("mobile-sort-dir");
+    if (mobileSelect && mobileSelect.value !== sortKey) {
+        mobileSelect.value = sortKey;
+    }
+    if (mobileDir) {
+        mobileDir.textContent = sortDir === "asc" ? "↑ Asc" : "↓ Desc";
+    }
 }
 
 function renderContainersTable() {
     const tbody = document.getElementById("containers-tbody");
     if (!cachedContainers || cachedContainers.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" class="muted">No Docker containers discovered yet. Waiting for first poll...</td></tr>`;
+        tbody.innerHTML = `<tr class="empty-row"><td colspan="7" class="muted">No Docker containers discovered yet. Waiting for first poll...</td></tr>`;
         return;
     }
 
@@ -64,16 +72,19 @@ function renderContainersTable() {
         const ram = c.memory_gb !== null ? `${formatNum(c.memory_gb, 3)} GB` : "-";
         return `
             <tr class="clickable-row" onclick="window.location='/container/${encodeURIComponent(c.id)}'">
-                <td>
-                    <strong>${escapeHtml(c.name)}</strong>
-                    <div class="muted mono container-meta" title="${escapeHtml(c.short_id)} · ${escapeHtml(c.image || "")}">${escapeHtml(c.short_id)} · ${escapeHtml(c.image || "")}</div>
+                <td class="cell-primary" data-label="Container">
+                    <div class="cell-primary-main">
+                        <strong>${escapeHtml(c.name)}</strong>
+                        <div class="muted mono container-meta" title="${escapeHtml(c.short_id)} · ${escapeHtml(c.image || "")}">${escapeHtml(c.short_id)} · ${escapeHtml(c.image || "")}</div>
+                    </div>
+                    <div class="cell-primary-badge">${statusBadge(c.status)}</div>
                 </td>
-                <td>${statusBadge(c.status)}</td>
-                <td>${cpu}</td>
-                <td>${ram}</td>
-                <td>${formatINR(c.actual_usage_cost || 0)}</td>
-                <td>${formatINR(c.infrastructure_allocation || 0)}</td>
-                <td><strong>${formatINR(c.estimated_monthly_cost || 0)}</strong></td>
+                <td class="cell-status" data-label="Status">${statusBadge(c.status)}</td>
+                <td class="cell-metric mono" data-label="CPU">${cpu}</td>
+                <td class="cell-metric mono" data-label="RAM">${ram}</td>
+                <td class="cell-metric mono" data-label="Actual">${formatINR(c.actual_usage_cost || 0)}</td>
+                <td class="cell-metric mono" data-label="Infra">${formatINR(c.infrastructure_allocation || 0)}</td>
+                <td class="cell-total mono" data-label="Est. Monthly Cost"><strong>${formatINR(c.estimated_monthly_cost || 0)}</strong></td>
             </tr>
         `;
     }).join("");
@@ -139,10 +150,46 @@ document.addEventListener("DOMContentLoaded", () => {
                 sortKey = key;
                 sortDir = NUMERIC_SORT_KEYS.has(key) ? "desc" : "asc";
             }
+            const mobileSelect = document.getElementById("mobile-sort-select");
+    if (mobileSelect) {
+        mobileSelect.addEventListener("change", () => {
+            sortKey = mobileSelect.value;
+            sortDir = NUMERIC_SORT_KEYS.has(sortKey) ? "desc" : "asc";
             updateSortHeaders();
             renderContainersTable();
         });
+    }
+    const mobileDir = document.getElementById("mobile-sort-dir");
+    if (mobileDir) {
+        mobileDir.addEventListener("click", () => {
+            sortDir = sortDir === "asc" ? "desc" : "asc";
+            updateSortHeaders();
+            renderContainersTable();
+        });
+    }
+
+    updateSortHeaders();
+            renderContainersTable();
+        });
     });
+
+    const mobileSelect = document.getElementById("mobile-sort-select");
+    if (mobileSelect) {
+        mobileSelect.addEventListener("change", () => {
+            sortKey = mobileSelect.value;
+            sortDir = NUMERIC_SORT_KEYS.has(sortKey) ? "desc" : "asc";
+            updateSortHeaders();
+            renderContainersTable();
+        });
+    }
+    const mobileDir = document.getElementById("mobile-sort-dir");
+    if (mobileDir) {
+        mobileDir.addEventListener("click", () => {
+            sortDir = sortDir === "asc" ? "desc" : "asc";
+            updateSortHeaders();
+            renderContainersTable();
+        });
+    }
 
     updateSortHeaders();
     loadDashboard(true);

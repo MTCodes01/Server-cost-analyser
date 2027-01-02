@@ -44,11 +44,26 @@
 
 <div class="panel">
     <div class="panel-header">
-        <h2 class="panel-title">All Containers</h2>
-        <span class="muted">Click any container to view historical graphs &amp; full cost breakdown</span>
+        <div>
+            <h2 class="panel-title">All Containers</h2>
+            <span class="muted">Click any container to view historical graphs &amp; full cost breakdown</span>
+        </div>
+        <div class="mobile-sort-bar">
+            <label for="mobile-sort-select" class="sr-only">Sort containers by</label>
+            <select id="mobile-sort-select" aria-label="Sort containers by">
+                <option value="estimated_monthly_cost">Monthly Cost</option>
+                <option value="actual_usage_cost">Actual Usage</option>
+                <option value="infrastructure_allocation">Infra Allocation</option>
+                <option value="cpu_percent">CPU %</option>
+                <option value="memory_gb">RAM</option>
+                <option value="status">Status</option>
+                <option value="name">Name</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="mobile-sort-dir" aria-label="Toggle sort direction">↓ Desc</button>
+        </div>
     </div>
-    <div class="table-wrap">
-        <table>
+    <div class="table-wrap table-wrap-cards">
+        <table id="containers-table">
             <thead>
                 <tr>
                     <th class="sortable" data-sort="name">Container <span class="sort-indicator">↕</span></th>
