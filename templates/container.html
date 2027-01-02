@@ -1,21 +1,20 @@
-{% extends "base.html" %}
-{% block title %}{% if container %}{{ container.name }} — Container Details{% else %}Container Not Found{% endif %}{% endblock %}
+{{ define "title" }}{{ if .Container }}{{ .Container.Name }} — Container Details{{ else }}Container Not Found{{ end }}{{ end }}
 
-{% block content %}
-{% if not container %}
+{{ define "content" }}
+{{ if not .Container }}
 <div class="panel">
     <h1 class="page-title">Container Not Found</h1>
     <p class="muted" style="margin-top:8px;">No container with this ID exists in the database.</p>
     <a href="/" class="btn" style="display:inline-block; margin-top:14px;">Back to Dashboard</a>
 </div>
-{% else %}
+{{ else }}
 <div class="page-header">
     <div>
-        <h1 class="page-title">{{ container.name }} <span class="badge badge-{{ container.status }}">{{ container.status }}</span></h1>
-        <p class="page-subtitle mono">{{ container.short_id }} · {{ container.image }}</p>
+        <h1 class="page-title">{{ .Container.Name }} <span class="badge badge-{{ .Container.Status }}">{{ .Container.Status }}</span></h1>
+        <p class="page-subtitle mono">{{ .Container.ShortID }} · {{ .Container.Image }}</p>
     </div>
     <div style="display:flex; gap:10px;">
-        <a href="/calculator?container_id={{ container.id }}" class="btn btn-secondary">Open in Calculator</a>
+        <a href="/calculator?container_id={{ .Container.ID }}" class="btn btn-secondary">Open in Calculator</a>
         <a href="/" class="btn btn-secondary">Back to Dashboard</a>
     </div>
 </div>
@@ -119,13 +118,13 @@
 </div>
 
 <script>
-    window.CONTAINER_ID = {{ container.id | tojson }};
+    window.CONTAINER_ID = "{{ .Container.ID }}";
 </script>
-{% endif %}
-{% endblock %}
+{{ end }}
+{{ end }}
 
-{% block scripts %}
-{% if container %}
-<script src="{{ url_for('static', filename='js/container.js') }}"></script>
-{% endif %}
-{% endblock %}
+{{ define "scripts" }}
+{{ if .Container }}
+<script src="/static/js/container.js"></script>
+{{ end }}
+{{ end }}

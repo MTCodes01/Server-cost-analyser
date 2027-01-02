@@ -1,13 +1,14 @@
+{{ define "base.html" }}
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="csrf-token" content="{{ csrf_token }}">
-    <title>{% block title %}Docker Container Cost Tracker{% endblock %}</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+    <meta name="csrf-token" content="{{ .CSRFToken }}">
+    <title>{{ block "title" . }}Docker Container Cost Tracker{{ end }}</title>
+    <link rel="stylesheet" href="/static/css/style.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-    {% block head_extra %}{% endblock %}
+    {{ block "head_extra" . }}{{ end }}
 </head>
 <body>
     <header class="topbar">
@@ -17,11 +18,11 @@
                 Docker Cost Tracker
             </a>
             <nav class="nav">
-                <a href="/" class="nav-link {% if active_page == 'dashboard' %}active{% endif %}">Dashboard</a>
-                <a href="/calculator" class="nav-link {% if active_page == 'calculator' %}active{% endif %}">Cost Calculator</a>
-                <a href="/api-management" class="nav-link {% if active_page == 'api_management' %}active{% endif %}">API Management</a>
-                <a href="/api-docs" class="nav-link {% if active_page == 'api_docs' %}active{% endif %}">API Docs</a>
-                <a href="/settings" class="nav-link {% if active_page == 'settings' %}active{% endif %}">Settings</a>
+                <a href="/" class="nav-link {{ if eq .ActivePage "dashboard" }}active{{ end }}">Dashboard</a>
+                <a href="/calculator" class="nav-link {{ if eq .ActivePage "calculator" }}active{{ end }}">Cost Calculator</a>
+                <a href="/api-management" class="nav-link {{ if eq .ActivePage "api_management" }}active{{ end }}">API Management</a>
+                <a href="/api-docs" class="nav-link {{ if eq .ActivePage "api_docs" }}active{{ end }}">API Docs</a>
+                <a href="/settings" class="nav-link {{ if eq .ActivePage "settings" }}active{{ end }}">Settings</a>
             </nav>
             <div style="display:flex; align-items:center; gap:10px;">
                 <div class="monitor-pill" id="monitor-pill" title="Background monitor status">
@@ -29,7 +30,7 @@
                     <span id="monitor-pill-text">Connecting...</span>
                 </div>
                 <form method="POST" action="/logout" style="margin:0;">
-                    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="_csrf_token" value="{{ .CSRFToken }}">
                     <button type="submit" class="btn btn-secondary" style="padding:5px 11px; font-size:12px;">Logout</button>
                 </form>
             </div>
@@ -37,10 +38,11 @@
     </header>
 
     <main class="container main-content">
-        {% block content %}{% endblock %}
+        {{ block "content" . }}{{ end }}
     </main>
 
-    <script src="{{ url_for('static', filename='js/common.js') }}"></script>
-    {% block scripts %}{% endblock %}
+    <script src="/static/js/common.js"></script>
+    {{ block "scripts" . }}{{ end }}
 </body>
 </html>
+{{ end }}

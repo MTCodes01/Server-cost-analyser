@@ -1,7 +1,6 @@
-{% extends "base.html" %}
-{% block title %}Dashboard — Docker Cost Tracker{% endblock %}
+{{ define "title" }}Dashboard — Docker Cost Tracker{{ end }}
 
-{% block content %}
+{{ define "content" }}
 <div class="page-header">
     <div>
         <h1 class="page-title">Server &amp; Container Overview</h1>
@@ -65,8 +64,8 @@
         </table>
     </div>
 </div>
-{% endblock %}
+{{ end }}
 
-{% block scripts %}
-<script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
-{% endblock %}
+{{ define "scripts" }}
+<script src="/static/js/dashboard.js"></script>
+{{ end }}

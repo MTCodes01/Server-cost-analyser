@@ -2,9 +2,9 @@ services:
   cost-agent:
     build: .
     container_name: docker-cost-agent
-    command: ["python", "agent.py"]
+    command: ["--mode=agent"]
     restart: unless-stopped
-    mem_limit: 96m
+    mem_limit: 48m
     cpus: 0.25
     pids_limit: 32
     logging:
@@ -13,7 +13,7 @@ services:
         max-size: "10m"
         max-file: "3"
     volumes:
-      # Read-only Docker socket access (only the tiny agent touches Docker)
+      # Read-only Docker socket access (only the tiny Go agent touches Docker)
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./data:/app/data
     environment:
@@ -23,12 +23,13 @@ services:
   cost-tracker:
     build: .
     container_name: docker-cost-tracker
+    command: ["--mode=server"]
     restart: unless-stopped
     depends_on:
       - cost-agent
-    mem_limit: 256m
+    mem_limit: 64m
     cpus: 0.50
-    pids_limit: 48
+    pids_limit: 32
     logging:
       driver: "json-file"
       options:
@@ -41,7 +42,6 @@ services:
       - ./data:/app/data
     environment:
       - DATA_DIR=/app/data
-      - START_MONITOR=false
       - PORT=${PORT:-5050}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}

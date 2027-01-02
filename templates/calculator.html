@@ -1,7 +1,6 @@
-{% extends "base.html" %}
-{% block title %}Cost Calculator — Docker Cost Tracker{% endblock %}
+{{ define "title" }}Cost Calculator — Docker Cost Tracker{{ end }}
 
-{% block content %}
+{{ define "content" }}
 <div class="page-header">
     <div>
         <h1 class="page-title">Date Range Cost Calculator</h1>
@@ -100,8 +99,8 @@
         </table>
     </div>
 </div>
-{% endblock %}
+{{ end }}
 
-{% block scripts %}
-<script src="{{ url_for('static', filename='js/calculator.js') }}"></script>
-{% endblock %}
+{{ define "scripts" }}
+<script src="/static/js/calculator.js"></script>
+{{ end }}

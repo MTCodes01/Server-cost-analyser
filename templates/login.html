@@ -65,9 +65,9 @@
             </div>
             <p class="login-sub">Sign in with your administrator credentials</p>
 
-            {% if error %}
-            <div class="notice error">{{ error }}</div>
-            {% endif %}
+            {{ if .Error }}
+            <div class="notice error">{{ .Error }}</div>
+            {{ end }}
 
             <form method="POST" action="/login" id="login-form">
                 <div class="form-group">

@@ -1,7 +1,6 @@
-{% extends "base.html" %}
-{% block title %}API Management — Docker Cost Tracker{% endblock %}
+{{ define "title" }}API Management — Docker Cost Tracker{{ end }}
 
-{% block content %}
+{{ define "content" }}
 <div class="page-header">
     <div>
         <h1 class="page-title">External API Management</h1>
@@ -152,8 +151,8 @@
         </table>
     </div>
 </div>
-{% endblock %}
+{{ end }}
 
-{% block scripts %}
-<script src="{{ url_for('static', filename='js/api_management.js') }}"></script>
-{% endblock %}
+{{ define "scripts" }}
+<script src="/static/js/api_management.js"></script>
+{{ end }}

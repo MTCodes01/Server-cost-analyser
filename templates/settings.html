@@ -1,7 +1,6 @@
-{% extends "base.html" %}
-{% block title %}Settings — Docker Cost Tracker{% endblock %}
+{{ define "title" }}Settings — Docker Cost Tracker{{ end }}
 
-{% block content %}
+{{ define "content" }}
 <div class="page-header">
     <div>
         <h1 class="page-title">Cost &amp; Monitoring Configuration</h1>
@@ -22,8 +21,8 @@
         </div>
     </form>
 </div>
-{% endblock %}
+{{ end }}
 
-{% block scripts %}
-<script src="{{ url_for('static', filename='js/settings.js') }}"></script>
-{% endblock %}
+{{ define "scripts" }}
+<script src="/static/js/settings.js"></script>
+{{ end }}
