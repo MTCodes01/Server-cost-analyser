@@ -88,7 +88,15 @@ async function loadDashboard(force = false) {
         document.getElementById("stat-total").textContent = data.total_containers ?? 0;
         document.getElementById("stat-running").textContent = data.running_containers ?? 0;
         document.getElementById("stat-mtd").textContent = formatINR(data.total_server_expense_mtd);
+        const mtdSub = document.querySelector("#stat-mtd + .card-sub");
+        if (mtdSub && data.unallocated_expense_mtd !== undefined) {
+            mtdSub.textContent = `Unallocated: ${formatINR(data.unallocated_expense_mtd)}`;
+        }
         document.getElementById("stat-est-monthly").textContent = formatINR(data.estimated_monthly_expense);
+        const estSub = document.querySelector("#stat-est-monthly + .card-sub");
+        if (estSub && data.estimated_unallocated !== undefined) {
+            estSub.textContent = `Unallocated: ${formatINR(data.estimated_unallocated)}${data.provisional ? " (provisional)" : ""}`;
+        }
 
         if (data.most_expensive) {
             document.getElementById("stat-most-cost").textContent = formatINR(data.most_expensive.estimated_monthly_cost);

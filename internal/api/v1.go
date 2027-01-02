@@ -305,8 +305,14 @@ func (h *V1Handler) handleServerOverview(w http.ResponseWriter, r *http.Request,
 	}
 	nowTS := time.Now().Unix()
 	containers, _ := h.store.GetAllContainers()
-	recent, _ := cost.CalculateAllContainersCost(h.store, nowTS-86400, nowTS)
-	var estMonthly float64
+	forecast, _ := cost.CalculateForecast(h.store, nowTS)
+	var estMonthly, estUnalloc float64
+	var provisional bool
+	if forecast != nil {
+		estMonthly = forecast.EstimatedMonthlyExpense
+		estUnalloc = forecast.EstimatedUnallocated
+		provisional = forecast.Provisional
+	}
 	var running, stopped, deleted int
 	for _, c := range containers {
 		switch c.Status {
@@ -317,15 +323,12 @@ func (h *V1Handler) handleServerOverview(w http.ResponseWriter, r *http.Request,
 		case "deleted":
 			deleted++
 		}
-		if c.Status != "deleted" && recent != nil {
-			if rc, ok := recent.Containers[c.ID]; ok && rc.MonitoredSeconds > 0 {
-				estMonthly += (rc.TotalExpenseRaw / float64(rc.MonitoredSeconds)) * cost.SecondsPerMonth
-			}
-		}
 	}
 	info := getHostInfo()
 	info["containers"] = map[string]int{"total": len(containers), "running": running, "stopped": stopped, "deleted": deleted}
-	info["estimated_monthly_expense"] = float64(int(estMonthly*100+0.5)) / 100
+	info["estimated_monthly_expense"] = estMonthly
+	info["estimated_unallocated"] = estUnalloc
+	info["provisional"] = provisional
 	info["currency"] = "INR"
 	writeOK(w, info)
 	return http.StatusOK, ""
@@ -400,7 +403,7 @@ func (h *V1Handler) handleListContainers(w http.ResponseWriter, r *http.Request,
 
 	nowTS := time.Now().Unix()
 	latestMap, _ := h.store.GetLatestMetricsMap()
-	recent, _ := cost.CalculateAllContainersCost(h.store, nowTS-86400, nowTS)
+	forecast, _ := cost.CalculateForecast(h.store, nowTS)
 	minFirst := nowTS
 	for _, c := range pageItems {
 		if c.FirstSeen < minFirst {
@@ -416,10 +419,8 @@ func (h *V1Handler) handleListContainers(w http.ResponseWriter, r *http.Request,
 	for _, c := range pageItems {
 		latest := latestMap[c.ID]
 		var estMo float64
-		if recent != nil && c.Status != "deleted" {
-			if rc, ok := recent.Containers[c.ID]; ok && rc.MonitoredSeconds > 0 {
-				estMo = float64(int(((rc.TotalExpenseRaw/float64(rc.MonitoredSeconds))*cost.SecondsPerMonth)*100+0.5)) / 100
-			}
+		if forecast != nil && c.Status != "deleted" {
+			estMo = forecast.ContainerMonthly[c.ID]
 		}
 		var lt cost.ContainerCost
 		if lifetimeAll != nil {
@@ -656,6 +657,8 @@ func formatCostPayload(cid, name string, startTS, endTS int64, res *cost.Contain
 			"electricity":    res.ElectricityAllocation,
 			"infrastructure": res.InfrastructureOverhead,
 			"total":          res.TotalExpense,
+			"fully_loaded":   res.FullyLoadedExpense,
+			"list_price":     res.ListPrice,
 			"currency":       "INR",
 		}
 	} else {
@@ -789,7 +792,7 @@ func (h *V1Handler) handleCustomerOverview(w http.ResponseWriter, r *http.Reques
 		return http.StatusOK, ""
 	}
 	nowTS := time.Now().Unix()
-	recent, _ := cost.CalculateAllContainersCost(h.store, nowTS-86400, nowTS)
+	forecast, _ := cost.CalculateForecast(h.store, nowTS)
 	minFirst := nowTS
 	for _, c := range containers {
 		if c.FirstSeen < minFirst {
@@ -805,10 +808,8 @@ func (h *V1Handler) handleCustomerOverview(w http.ResponseWriter, r *http.Reques
 			running++
 		}
 		var estMo, ltC float64
-		if recent != nil && c.Status != "deleted" {
-			if rc, ok := recent.Containers[c.ID]; ok && rc.MonitoredSeconds > 0 {
-				estMo = (rc.TotalExpenseRaw / float64(rc.MonitoredSeconds)) * cost.SecondsPerMonth
-			}
+		if forecast != nil && c.Status != "deleted" {
+			estMo = forecast.ContainerMonthly[c.ID]
 		}
 		if lifetimeAll != nil {
 			ltC = lifetimeAll.Containers[c.ID].TotalExpenseRaw

@@ -32,6 +32,8 @@ type Container struct {
 	HostingAccountID  *string `json:"hosting_account_id"`
 	ApplicationName   *string `json:"application_name"`
 	ServiceIdentifier *string `json:"service_identifier"`
+	WorkloadKey       *string `json:"workload_key"`
+	FinishedAt        *string `json:"finished_at"`
 }
 
 type Metric struct {
@@ -40,6 +42,7 @@ type Metric struct {
 	Timestamp        int64    `json:"timestamp"`
 	Status           string   `json:"status"`
 	StartedAt        *string  `json:"started_at"`
+	FinishedAt       *string  `json:"finished_at"`
 	RestartCount     int      `json:"restart_count"`
 	CPUPercent       *float64 `json:"cpu_percent"`
 	CPUTotalNS       *int64   `json:"cpu_total_ns"`
@@ -53,6 +56,8 @@ type Metric struct {
 	WritableBytes    int64    `json:"writable_bytes"`
 	VolumeBytes      int64    `json:"volume_bytes"`
 	UptimeSeconds    int64    `json:"uptime_seconds"`
+	InterfacesJSON   *string  `json:"interfaces_json,omitempty"`
+	StorageUnknown   int      `json:"storage_unknown"`
 }
 
 type ContainerEvent struct {
@@ -105,10 +110,13 @@ type RollupSummary struct {
 	GapCount           int
 	RuntimeSeconds     int64
 	CPUNSTotal         int64
+	CPUNSRecovered     int64
 	PeakCPUPercent     float64
 	RAMByteSeconds     float64
 	NetRXBytes         int64
 	NetTXBytes         int64
+	NetRXRecovered     int64
+	NetTXRecovered     int64
 	BlkReadBytes       int64
 	BlkWriteBytes      int64
 	StorageByteSeconds float64
@@ -146,6 +154,16 @@ func (s *Store) Close() error {
 func (s *Store) initSchema() error {
 	schema := `
 	CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY,
+		value REAL NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS settings_text (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS host_capacity (
 		key TEXT PRIMARY KEY,
 		value REAL NOT NULL,
 		updated_at INTEGER NOT NULL
@@ -291,7 +309,7 @@ func (s *Store) initSchema() error {
 	}
 	_ = rows.Close()
 
-	for _, col := range []string{"customer_id", "hosting_account_id", "application_name", "service_identifier"} {
+	for _, col := range []string{"customer_id", "hosting_account_id", "application_name", "service_identifier", "workload_key", "finished_at"} {
 		if !existingCols[col] {
 			if _, err := s.DB.Exec(fmt.Sprintf("ALTER TABLE containers ADD COLUMN %s TEXT;", col)); err != nil {
 				return err
@@ -300,10 +318,55 @@ func (s *Store) initSchema() error {
 	}
 	_, _ = s.DB.Exec("CREATE INDEX IF NOT EXISTS idx_containers_customer ON containers (customer_id);")
 	_, _ = s.DB.Exec("CREATE INDEX IF NOT EXISTS idx_containers_app ON containers (application_name);")
+	_, _ = s.DB.Exec("CREATE INDEX IF NOT EXISTS idx_containers_workload ON containers (workload_key);")
+
+	// Safe column migrations on metrics and hourly_rollups
+	mCols := map[string]bool{}
+	if mr, err := s.DB.Query("PRAGMA table_info(metrics)"); err == nil {
+		for mr.Next() {
+			var cid, nn, pk int
+			var name, ct string
+			var df sql.NullString
+			if mr.Scan(&cid, &name, &ct, &nn, &df, &pk) == nil {
+				mCols[name] = true
+			}
+		}
+		_ = mr.Close()
+	}
+	if !mCols["finished_at"] {
+		_, _ = s.DB.Exec("ALTER TABLE metrics ADD COLUMN finished_at TEXT;")
+	}
+	if !mCols["interfaces_json"] {
+		_, _ = s.DB.Exec("ALTER TABLE metrics ADD COLUMN interfaces_json TEXT;")
+	}
+	if !mCols["storage_unknown"] {
+		_, _ = s.DB.Exec("ALTER TABLE metrics ADD COLUMN storage_unknown INTEGER NOT NULL DEFAULT 0;")
+	}
+
+	rCols := map[string]bool{}
+	if rr, err := s.DB.Query("PRAGMA table_info(hourly_rollups)"); err == nil {
+		for rr.Next() {
+			var cid, nn, pk int
+			var name, ct string
+			var df sql.NullString
+			if rr.Scan(&cid, &name, &ct, &nn, &df, &pk) == nil {
+				rCols[name] = true
+			}
+		}
+		_ = rr.Close()
+	}
+	for _, rc := range []string{"cpu_ns_recovered", "net_rx_recovered", "net_tx_recovered"} {
+		if !rCols[rc] {
+			_, _ = s.DB.Exec(fmt.Sprintf("ALTER TABLE hourly_rollups ADD COLUMN %s INTEGER NOT NULL DEFAULT 0;", rc))
+		}
+	}
 
 	now := time.Now().Unix()
 	for k, v := range config.DefaultSettings {
 		_, _ = s.DB.Exec("INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)", k, v, now)
+	}
+	for k, v := range config.DefaultTextSettings {
+		_, _ = s.DB.Exec("INSERT OR IGNORE INTO settings_text (key, value, updated_at) VALUES (?, ?, ?)", k, v, now)
 	}
 
 	_ = s.ConsolidateDuplicateNames()
@@ -337,12 +400,12 @@ func nullFloatPtr(nf sql.NullFloat64) *float64 {
 
 func scanContainer(scanner interface{ Scan(...any) error }) (Container, error) {
 	var c Container
-	var img, startedAt, custID, acctID, appName, svcID sql.NullString
+	var img, startedAt, finishedAt, custID, acctID, appName, svcID, wkKey sql.NullString
 	var createdAt, deletedAt sql.NullInt64
 	err := scanner.Scan(
 		&c.ID, &c.ShortID, &c.Name, &img, &c.Status, &createdAt, &startedAt,
 		&c.RestartCount, &c.FirstSeen, &c.LastSeen, &deletedAt,
-		&custID, &acctID, &appName, &svcID,
+		&custID, &acctID, &appName, &svcID, &wkKey, &finishedAt,
 	)
 	if err != nil {
 		return c, err
@@ -350,15 +413,17 @@ func scanContainer(scanner interface{ Scan(...any) error }) (Container, error) {
 	c.Image = img.String
 	c.CreatedAt = nullIntPtr(createdAt)
 	c.StartedAt = nullStrPtr(startedAt)
+	c.FinishedAt = nullStrPtr(finishedAt)
 	c.DeletedAt = nullIntPtr(deletedAt)
 	c.CustomerID = nullStrPtr(custID)
 	c.HostingAccountID = nullStrPtr(acctID)
 	c.ApplicationName = nullStrPtr(appName)
 	c.ServiceIdentifier = nullStrPtr(svcID)
+	c.WorkloadKey = nullStrPtr(wkKey)
 	return c, nil
 }
 
-const containerCols = `id, short_id, name, image, status, created_at, started_at, restart_count, first_seen, last_seen, deleted_at, customer_id, hosting_account_id, application_name, service_identifier`
+const containerCols = `id, short_id, name, image, status, created_at, started_at, restart_count, first_seen, last_seen, deleted_at, customer_id, hosting_account_id, application_name, service_identifier, workload_key, finished_at`
 
 func (s *Store) GetSettings() map[string]float64 {
 	out := make(map[string]float64, len(config.DefaultSettings))
@@ -400,6 +465,100 @@ func (s *Store) UpdateSettings(updates map[string]float64) map[string]float64 {
 
 func (s *Store) ResetSettings() map[string]float64 {
 	return s.UpdateSettings(config.DefaultSettings)
+}
+
+func (s *Store) GetTextSettings() map[string]string {
+	out := make(map[string]string, len(config.DefaultTextSettings))
+	for k, v := range config.DefaultTextSettings {
+		out[k] = v
+	}
+	rows, err := s.DB.Query("SELECT key, value FROM settings_text")
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if rows.Scan(&k, &v) == nil {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (s *Store) UpdateTextSettings(updates map[string]string) map[string]string {
+	now := time.Now().Unix()
+	tx, err := s.DB.Begin()
+	if err == nil {
+		for k, v := range updates {
+			if _, ok := config.DefaultTextSettings[k]; ok {
+				_, _ = tx.Exec(
+					`INSERT INTO settings_text (key, value, updated_at) VALUES (?, ?, ?)
+					 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+					k, strings.TrimSpace(v), now,
+				)
+			}
+		}
+		_ = tx.Commit()
+	}
+	return s.GetTextSettings()
+}
+
+func (s *Store) SetHostCapacity(cpuCores, ramGiB, diskGiB float64) {
+	now := time.Now().Unix()
+	for k, v := range map[string]float64{"cpu": cpuCores, "ram": ramGiB, "disk": diskGiB} {
+		if v > 0 {
+			_, _ = s.DB.Exec(
+				`INSERT INTO host_capacity (key, value, updated_at) VALUES (?, ?, ?)
+				 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+				k, v, now,
+			)
+		}
+	}
+}
+
+func (s *Store) GetHostCapacity() (cpuCores, ramGiB, diskGiB float64) {
+	rows, err := s.DB.Query("SELECT key, value FROM host_capacity")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		var v float64
+		if rows.Scan(&k, &v) == nil {
+			switch k {
+			case "cpu":
+				cpuCores = v
+			case "ram":
+				ramGiB = v
+			case "disk":
+				diskGiB = v
+			}
+		}
+	}
+	return
+}
+
+func (s *Store) GetHeartbeatsInRange(startTS, endTS int64) ([]Heartbeat, error) {
+	rows, err := s.DB.Query(
+		"SELECT id, timestamp, containers_polled, status, message FROM monitor_heartbeats WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC",
+		startTS, endTS,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var list []Heartbeat
+	for rows.Next() {
+		var hb Heartbeat
+		var msg sql.NullString
+		if rows.Scan(&hb.ID, &hb.Timestamp, &hb.ContainersPolled, &hb.Status, &msg) == nil {
+			hb.Message = nullStrPtr(msg)
+			list = append(list, hb)
+		}
+	}
+	return list, nil
 }
 
 func (s *Store) GetAllContainers() ([]Container, error) {
@@ -477,12 +636,13 @@ func (s *Store) UpdateContainerMapping(id string, custID, acctID, appName, svcID
 
 func (s *Store) GetLatestMetricsMap() (map[string]Metric, error) {
 	rows, err := s.DB.Query(`
-		SELECT m.id, m.container_id, m.timestamp, m.status, m.started_at, m.restart_count,
+		SELECT m.id, m.container_id, m.timestamp, m.status, m.started_at, m.finished_at, m.restart_count,
 		       m.cpu_percent, m.cpu_total_ns, m.memory_bytes, m.memory_limit_bytes,
 		       COALESCE(m.net_rx_bytes, 0), COALESCE(m.net_tx_bytes, 0),
 		       COALESCE(m.blk_read_bytes, 0), COALESCE(m.blk_write_bytes, 0),
 		       COALESCE(m.storage_bytes, 0), COALESCE(m.writable_bytes, 0),
-		       COALESCE(m.volume_bytes, 0), COALESCE(m.uptime_seconds, 0)
+		       COALESCE(m.volume_bytes, 0), COALESCE(m.uptime_seconds, 0),
+		       m.interfaces_json, COALESCE(m.storage_unknown, 0)
 		FROM metrics m
 		INNER JOIN (SELECT MAX(id) AS max_id FROM metrics GROUP BY container_id) latest
 		ON m.id = latest.max_id
@@ -494,17 +654,19 @@ func (s *Store) GetLatestMetricsMap() (map[string]Metric, error) {
 	out := make(map[string]Metric)
 	for rows.Next() {
 		var m Metric
-		var startedAt sql.NullString
+		var startedAt, finishedAt, ifJSON sql.NullString
 		var cpuPct sql.NullFloat64
 		var cpuNS, memB, memLim sql.NullInt64
 		err := rows.Scan(
-			&m.ID, &m.ContainerID, &m.Timestamp, &m.Status, &startedAt, &m.RestartCount,
+			&m.ID, &m.ContainerID, &m.Timestamp, &m.Status, &startedAt, &finishedAt, &m.RestartCount,
 			&cpuPct, &cpuNS, &memB, &memLim, &m.NetRXBytes, &m.NetTXBytes,
 			&m.BlkReadBytes, &m.BlkWriteBytes, &m.StorageBytes, &m.WritableBytes,
-			&m.VolumeBytes, &m.UptimeSeconds,
+			&m.VolumeBytes, &m.UptimeSeconds, &ifJSON, &m.StorageUnknown,
 		)
 		if err == nil {
 			m.StartedAt = nullStrPtr(startedAt)
+			m.FinishedAt = nullStrPtr(finishedAt)
+			m.InterfacesJSON = nullStrPtr(ifJSON)
 			m.CPUPercent = nullFloatPtr(cpuPct)
 			m.CPUTotalNS = nullIntPtr(cpuNS)
 			m.MemoryBytes = nullIntPtr(memB)
@@ -517,12 +679,13 @@ func (s *Store) GetLatestMetricsMap() (map[string]Metric, error) {
 
 func (s *Store) GetMetricsInRangeByContainer(startTS, endTS int64) (map[string][]Metric, error) {
 	rows, err := s.DB.Query(`
-		SELECT id, container_id, timestamp, status, started_at, restart_count,
+		SELECT id, container_id, timestamp, status, started_at, finished_at, restart_count,
 		       cpu_percent, cpu_total_ns, memory_bytes, memory_limit_bytes,
 		       COALESCE(net_rx_bytes, 0), COALESCE(net_tx_bytes, 0),
 		       COALESCE(blk_read_bytes, 0), COALESCE(blk_write_bytes, 0),
 		       COALESCE(storage_bytes, 0), COALESCE(writable_bytes, 0),
-		       COALESCE(volume_bytes, 0), COALESCE(uptime_seconds, 0)
+		       COALESCE(volume_bytes, 0), COALESCE(uptime_seconds, 0),
+		       interfaces_json, COALESCE(storage_unknown, 0)
 		FROM metrics
 		WHERE timestamp >= ? AND timestamp <= ?
 		ORDER BY container_id ASC, timestamp ASC
@@ -534,16 +697,18 @@ func (s *Store) GetMetricsInRangeByContainer(startTS, endTS int64) (map[string][
 	out := make(map[string][]Metric)
 	for rows.Next() {
 		var m Metric
-		var startedAt sql.NullString
+		var startedAt, finishedAt, ifJSON sql.NullString
 		var cpuPct sql.NullFloat64
 		var cpuNS, memB, memLim sql.NullInt64
 		if err := rows.Scan(
-			&m.ID, &m.ContainerID, &m.Timestamp, &m.Status, &startedAt, &m.RestartCount,
+			&m.ID, &m.ContainerID, &m.Timestamp, &m.Status, &startedAt, &finishedAt, &m.RestartCount,
 			&cpuPct, &cpuNS, &memB, &memLim, &m.NetRXBytes, &m.NetTXBytes,
 			&m.BlkReadBytes, &m.BlkWriteBytes, &m.StorageBytes, &m.WritableBytes,
-			&m.VolumeBytes, &m.UptimeSeconds,
+			&m.VolumeBytes, &m.UptimeSeconds, &ifJSON, &m.StorageUnknown,
 		); err == nil {
 			m.StartedAt = nullStrPtr(startedAt)
+			m.FinishedAt = nullStrPtr(finishedAt)
+			m.InterfacesJSON = nullStrPtr(ifJSON)
 			m.CPUPercent = nullFloatPtr(cpuPct)
 			m.CPUTotalNS = nullIntPtr(cpuNS)
 			m.MemoryBytes = nullIntPtr(memB)
@@ -556,12 +721,13 @@ func (s *Store) GetMetricsInRangeByContainer(startTS, endTS int64) (map[string][
 
 func (s *Store) GetContainerMetrics(cid string, startTS, endTS int64) ([]Metric, error) {
 	rows, err := s.DB.Query(`
-		SELECT id, container_id, timestamp, status, started_at, restart_count,
+		SELECT id, container_id, timestamp, status, started_at, finished_at, restart_count,
 		       cpu_percent, cpu_total_ns, memory_bytes, memory_limit_bytes,
 		       COALESCE(net_rx_bytes, 0), COALESCE(net_tx_bytes, 0),
 		       COALESCE(blk_read_bytes, 0), COALESCE(blk_write_bytes, 0),
 		       COALESCE(storage_bytes, 0), COALESCE(writable_bytes, 0),
-		       COALESCE(volume_bytes, 0), COALESCE(uptime_seconds, 0)
+		       COALESCE(volume_bytes, 0), COALESCE(uptime_seconds, 0),
+		       interfaces_json, COALESCE(storage_unknown, 0)
 		FROM metrics
 		WHERE container_id = ? AND timestamp >= ? AND timestamp <= ?
 		ORDER BY timestamp ASC
@@ -573,16 +739,18 @@ func (s *Store) GetContainerMetrics(cid string, startTS, endTS int64) ([]Metric,
 	var list []Metric
 	for rows.Next() {
 		var m Metric
-		var startedAt sql.NullString
+		var startedAt, finishedAt, ifJSON sql.NullString
 		var cpuPct sql.NullFloat64
 		var cpuNS, memB, memLim sql.NullInt64
 		if err := rows.Scan(
-			&m.ID, &m.ContainerID, &m.Timestamp, &m.Status, &startedAt, &m.RestartCount,
+			&m.ID, &m.ContainerID, &m.Timestamp, &m.Status, &startedAt, &finishedAt, &m.RestartCount,
 			&cpuPct, &cpuNS, &memB, &memLim, &m.NetRXBytes, &m.NetTXBytes,
 			&m.BlkReadBytes, &m.BlkWriteBytes, &m.StorageBytes, &m.WritableBytes,
-			&m.VolumeBytes, &m.UptimeSeconds,
+			&m.VolumeBytes, &m.UptimeSeconds, &ifJSON, &m.StorageUnknown,
 		); err == nil {
 			m.StartedAt = nullStrPtr(startedAt)
+			m.FinishedAt = nullStrPtr(finishedAt)
+			m.InterfacesJSON = nullStrPtr(ifJSON)
 			m.CPUPercent = nullFloatPtr(cpuPct)
 			m.CPUTotalNS = nullIntPtr(cpuNS)
 			m.MemoryBytes = nullIntPtr(memB)
@@ -661,8 +829,9 @@ func (s *Store) GetHourlyRollupsSummary(startHourTS, endHourExcl int64) (map[str
 	}
 	rows, err := s.DB.Query(`
 		SELECT container_id, SUM(sample_count), SUM(monitored_seconds), SUM(gap_seconds), SUM(gap_count),
-		       SUM(runtime_seconds), SUM(cpu_ns_total), MAX(peak_cpu_percent), SUM(ram_byte_seconds),
-		       SUM(net_rx_bytes), SUM(net_tx_bytes), SUM(blk_read_bytes), SUM(blk_write_bytes),
+		       SUM(runtime_seconds), SUM(cpu_ns_total), COALESCE(SUM(cpu_ns_recovered), 0), MAX(peak_cpu_percent), SUM(ram_byte_seconds),
+		       SUM(net_rx_bytes), SUM(net_tx_bytes), COALESCE(SUM(net_rx_recovered), 0), COALESCE(SUM(net_tx_recovered), 0),
+		       SUM(blk_read_bytes), SUM(blk_write_bytes),
 		       SUM(storage_byte_seconds), SUM(storage_seconds), SUM(counter_resets)
 		FROM hourly_rollups
 		WHERE hour_ts >= ? AND hour_ts < ?
@@ -677,8 +846,9 @@ func (s *Store) GetHourlyRollupsSummary(startHourTS, endHourExcl int64) (map[str
 		var r RollupSummary
 		if err := rows.Scan(
 			&cid, &r.SampleCount, &r.MonitoredSeconds, &r.GapSeconds, &r.GapCount,
-			&r.RuntimeSeconds, &r.CPUNSTotal, &r.PeakCPUPercent, &r.RAMByteSeconds,
-			&r.NetRXBytes, &r.NetTXBytes, &r.BlkReadBytes, &r.BlkWriteBytes,
+			&r.RuntimeSeconds, &r.CPUNSTotal, &r.CPUNSRecovered, &r.PeakCPUPercent, &r.RAMByteSeconds,
+			&r.NetRXBytes, &r.NetTXBytes, &r.NetRXRecovered, &r.NetTXRecovered,
+			&r.BlkReadBytes, &r.BlkWriteBytes,
 			&r.StorageByteSeconds, &r.StorageSeconds, &r.CounterResets,
 		); err == nil {
 			out[cid] = r

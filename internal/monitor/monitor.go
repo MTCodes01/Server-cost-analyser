@@ -22,34 +22,39 @@ type DockerMonitor struct {
 	httpClient         *http.Client
 	socketPath         string
 	volSizesCache      map[string]int64
+	volUnknownCache    map[string]bool
 	lastDFAt           time.Time
 	sizeRwCache        map[string]int64
 	lastSizeAt         time.Time
 	inspectMu          sync.RWMutex
 	inspectCache       map[string]dockerInspect
 	lastInspectRefresh time.Time
+	lastCapacityAt     time.Time
 	lastMetricCache    map[string]db.Metric
 	lastPruneAt        time.Time
 }
 
 type dockerListItem struct {
-	ID      string   `json:"Id"`
-	Names   []string `json:"Names"`
-	Image   string   `json:"Image"`
-	State   string   `json:"State"`
-	Status  string   `json:"Status"`
-	Created int64    `json:"Created"`
-	SizeRw  int64    `json:"SizeRw"`
+	ID      string            `json:"Id"`
+	Names   []string          `json:"Names"`
+	Image   string            `json:"Image"`
+	State   string            `json:"State"`
+	Status  string            `json:"Status"`
+	Created int64             `json:"Created"`
+	SizeRw  int64             `json:"SizeRw"`
+	Labels  map[string]string `json:"Labels"`
 }
 
 type dockerInspect struct {
 	State struct {
-		Status    string `json:"Status"`
-		StartedAt string `json:"StartedAt"`
+		Status     string `json:"Status"`
+		StartedAt  string `json:"StartedAt"`
+		FinishedAt string `json:"FinishedAt"`
 	} `json:"State"`
 	RestartCount int `json:"RestartCount"`
 	Config       struct {
-		Image string `json:"Image"`
+		Image  string            `json:"Image"`
+		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
 	Mounts []struct {
 		Type string `json:"Type"`
@@ -90,19 +95,22 @@ type dockerStats struct {
 }
 
 type collectedItem struct {
-	CID           string
-	ShortID       string
-	Name          string
-	ImageName     string
-	Status        string
-	StartedAtStr  string
-	StartedEpoch  *int64
-	CreatedEpoch  *int64
-	RestartCount  int
-	WritableBytes int64
-	VolumeBytes   int64
-	StorageBytes  int64
-	Stats         *dockerStats
+	CID            string
+	ShortID        string
+	Name           string
+	WorkloadKey    string
+	ImageName      string
+	Status         string
+	StartedAtStr   string
+	FinishedAtStr  string
+	StartedEpoch   *int64
+	CreatedEpoch   *int64
+	RestartCount   int
+	WritableBytes  int64
+	VolumeBytes    int64
+	StorageBytes   int64
+	StorageUnknown int
+	Stats          *dockerStats
 }
 
 func New(store *db.Store) *DockerMonitor {
@@ -122,6 +130,7 @@ func New(store *db.Store) *DockerMonitor {
 		socketPath:      sock,
 		httpClient:      &http.Client{Transport: tr, Timeout: 10 * time.Second},
 		volSizesCache:   make(map[string]int64),
+		volUnknownCache: make(map[string]bool),
 		sizeRwCache:     make(map[string]int64),
 		inspectCache:    make(map[string]dockerInspect),
 		lastMetricCache: make(map[string]db.Metric),
@@ -154,9 +163,43 @@ func parseDockerTimestamp(ts string) *int64 {
 	return &v
 }
 
-func (m *DockerMonitor) refreshVolumeSizes() map[string]int64 {
+func isAliveStatus(status string) bool {
+	return status == "running" || status == "paused"
+}
+
+func buildWorkloadKey(name string, labels map[string]string) string {
+	proj := labels["com.docker.compose.project"]
+	svc := labels["com.docker.compose.service"]
+	num := labels["com.docker.compose.container-number"]
+	if proj != "" && svc != "" {
+		if num == "" {
+			num = "1"
+		}
+		return proj + ":" + svc + ":" + num
+	}
+	return name
+}
+
+func (m *DockerMonitor) refreshHostCapacity() {
+	if time.Since(m.lastCapacityAt) < 10*time.Minute {
+		return
+	}
+	var info struct {
+		NCPU     int    `json:"NCPU"`
+		MemTotal uint64 `json:"MemTotal"`
+	}
+	if err := m.dockerGet("/info", &info); err == nil {
+		cpu := float64(info.NCPU)
+		ram := float64(info.MemTotal) / (1024.0 * 1024.0 * 1024.0)
+		disk := getRootDiskGiB()
+		m.store.SetHostCapacity(cpu, ram, disk)
+		m.lastCapacityAt = time.Now()
+	}
+}
+
+func (m *DockerMonitor) refreshVolumeSizes() (map[string]int64, map[string]bool) {
 	if time.Since(m.lastDFAt) < 10*time.Minute && len(m.volSizesCache) > 0 {
-		return m.volSizesCache
+		return m.volSizesCache, m.volUnknownCache
 	}
 	var df struct {
 		Volumes []struct {
@@ -169,19 +212,28 @@ func (m *DockerMonitor) refreshVolumeSizes() map[string]int64 {
 	}
 	if err := m.dockerGet("/system/df", &df); err == nil {
 		cache := make(map[string]int64, len(df.Volumes))
+		unk := make(map[string]bool)
 		for _, v := range df.Volumes {
-			if v.Name != "" && v.UsageData.Size > 0 {
-				rc := v.UsageData.RefCount
-				if rc < 1 {
-					rc = 1
-				}
-				cache[v.Name] = v.UsageData.Size / rc
+			if v.Name == "" {
+				continue
+			}
+			if v.UsageData.Size < 0 || v.UsageData.RefCount < 0 {
+				unk[v.Name] = true
+				continue
+			}
+			if v.UsageData.RefCount == 0 {
+				// RefCount == 0 stays unallocated per LOGIC.md Section 4
+				continue
+			}
+			if v.UsageData.Size > 0 {
+				cache[v.Name] = v.UsageData.Size / v.UsageData.RefCount
 			}
 		}
 		m.volSizesCache = cache
+		m.volUnknownCache = unk
 		m.lastDFAt = time.Now()
 	}
-	return m.volSizesCache
+	return m.volSizesCache, m.volUnknownCache
 }
 
 func (m *DockerMonitor) refreshSizeRw() map[string]int64 {
@@ -202,7 +254,7 @@ func (m *DockerMonitor) refreshSizeRw() map[string]int64 {
 	return m.sizeRwCache
 }
 
-func extractCPU(st *dockerStats, prevCPU *int64, prevTS *int64, nowTS int64) (float64, int64) {
+func extractCPU(st *dockerStats, prevCPU *int64, prevTS *int64, nowTS int64, sameBoot bool) (float64, int64) {
 	total := int64(st.CPUStats.CPUUsage.TotalUsage)
 	online := st.CPUStats.OnlineCPUs
 	if online <= 0 {
@@ -219,7 +271,7 @@ func extractCPU(st *dockerStats, prevCPU *int64, prevTS *int64, nowTS int64) (fl
 		sysDelta := float64(sys - preSys)
 		return (cpuDelta / sysDelta) * float64(online) * 100.0, total
 	}
-	if prevCPU != nil && prevTS != nil && nowTS > *prevTS && total >= *prevCPU {
+	if sameBoot && prevCPU != nil && prevTS != nil && nowTS > *prevTS && total >= *prevCPU {
 		dtNS := float64(nowTS-*prevTS) * 1e9
 		return (float64(total-*prevCPU) / dtNS) * 100.0, total
 	}
@@ -227,25 +279,31 @@ func extractCPU(st *dockerStats, prevCPU *int64, prevTS *int64, nowTS int64) (fl
 }
 
 func extractMemory(st *dockerStats) (int64, int64) {
-	usage := int64(st.MemoryStats.Usage)
-	cache := int64(st.MemoryStats.Stats["inactive_file"])
-	if cache == 0 {
-		cache = int64(st.MemoryStats.Stats["cache"])
+	usage := st.MemoryStats.Usage
+	// LOGIC.md Section 4: inactive_file on cgroup v2, total_inactive_file on cgroup v1
+	var inactive uint64
+	if v, ok := st.MemoryStats.Stats["inactive_file"]; ok {
+		inactive = v
+	} else if v, ok := st.MemoryStats.Stats["total_inactive_file"]; ok {
+		inactive = v
 	}
-	ws := usage - cache
-	if ws < 0 {
-		ws = 0
+	ws := usage
+	if inactive < usage {
+		ws = usage - inactive
 	}
-	return ws, int64(st.MemoryStats.Limit)
+	return int64(ws), int64(st.MemoryStats.Limit)
 }
 
-func extractNetwork(st *dockerStats) (int64, int64) {
+func extractNetwork(st *dockerStats) (int64, int64, string) {
 	var rx, tx uint64
-	for _, iface := range st.Networks {
+	ifMap := make(map[string][2]uint64, len(st.Networks))
+	for name, iface := range st.Networks {
 		rx += iface.RXBytes
 		tx += iface.TXBytes
+		ifMap[name] = [2]uint64{iface.RXBytes, iface.TXBytes}
 	}
-	return int64(rx), int64(tx)
+	b, _ := json.Marshal(ifMap)
+	return int64(rx), int64(tx), string(b)
 }
 
 func extractBlkio(st *dockerStats) (int64, int64) {
@@ -261,8 +319,57 @@ func extractBlkio(st *dockerStats) (int64, int64) {
 	return int64(r), int64(w)
 }
 
+// Compute per-interface delta without resets across missing interfaces
+func deltaInterfaces(currJSON, prevJSON *string, currTotalRX, currTotalTX, prevTotalRX, prevTotalTX int64, sameBoot bool) (int64, int64, bool) {
+	if !sameBoot {
+		return currTotalRX, currTotalTX, false
+	}
+	if currJSON == nil || prevJSON == nil || *currJSON == "" || *prevJSON == "" {
+		var drx, dtx int64
+		anomaly := false
+		if currTotalRX >= prevTotalRX {
+			drx = currTotalRX - prevTotalRX
+		} else {
+			anomaly = true
+		}
+		if currTotalTX >= prevTotalTX {
+			dtx = currTotalTX - prevTotalTX
+		} else {
+			anomaly = true
+		}
+		return drx, dtx, anomaly
+	}
+	var currM, prevM map[string][2]uint64
+	if json.Unmarshal([]byte(*currJSON), &currM) != nil || json.Unmarshal([]byte(*prevJSON), &prevM) != nil {
+		return 0, 0, false
+	}
+	var drx, dtx int64
+	anomaly := false
+	for ifName, cv := range currM {
+		pv, existed := prevM[ifName]
+		if !existed {
+			drx += int64(cv[0])
+			dtx += int64(cv[1])
+			continue
+		}
+		if cv[0] >= pv[0] {
+			drx += int64(cv[0] - pv[0])
+		} else {
+			anomaly = true
+		}
+		if cv[1] >= pv[1] {
+			dtx += int64(cv[1] - pv[1])
+		} else {
+			anomaly = true
+		}
+	}
+	return drx, dtx, anomaly
+}
+
 func (m *DockerMonitor) PollOnce() int {
 	nowTS := time.Now().Unix()
+	m.refreshHostCapacity()
+
 	var containers []dockerListItem
 	if err := m.dockerGet("/containers/json?all=1", &containers); err != nil {
 		log.Printf("[WARN] Docker daemon unreachable: %v", err)
@@ -273,14 +380,13 @@ func (m *DockerMonitor) PollOnce() int {
 		return 0
 	}
 
-	volSizes := m.refreshVolumeSizes()
+	volSizes, volUnknown := m.refreshVolumeSizes()
 	sizeRwMap := m.refreshSizeRw()
 	refreshAllInspect := time.Since(m.lastInspectRefresh) >= 5*time.Minute
 	if refreshAllInspect {
 		m.lastInspectRefresh = time.Now()
 	}
 
-	// Collect stats concurrently with worker pool of 4
 	jobs := make(chan dockerListItem, len(containers))
 	results := make(chan collectedItem, len(containers))
 	var wg sync.WaitGroup
@@ -308,23 +414,31 @@ func (m *DockerMonitor) PollOnce() int {
 				}
 				stateStr := strings.ToLower(c.State)
 				writable := sizeRwMap[cid]
+				storageUnknown := 0
+				if writable < 0 {
+					writable = 0
+					storageUnknown = 1
+				}
 				var volBytes int64
+
 				m.inspectMu.RLock()
 				insp, hasInsp := m.inspectCache[cid]
 				m.inspectMu.RUnlock()
 
-				if stateStr == "" || stateStr == "running" || stateStr == "restarting" {
-					if !hasInsp || refreshAllInspect || strings.ToLower(insp.State.Status) != stateStr {
-						var fresh dockerInspect
-						if err := m.dockerGet("/containers/"+cid+"/json", &fresh); err == nil {
-							insp = fresh
-							m.inspectMu.Lock()
-							m.inspectCache[cid] = fresh
-							m.inspectMu.Unlock()
-						}
+				if !hasInsp || refreshAllInspect || stateStr == "" || strings.ToLower(insp.State.Status) != stateStr {
+					var fresh dockerInspect
+					if err := m.dockerGet("/containers/"+cid+"/json", &fresh); err == nil {
+						insp = fresh
+						m.inspectMu.Lock()
+						m.inspectCache[cid] = fresh
+						m.inspectMu.Unlock()
 					}
-					for _, mt := range insp.Mounts {
-						if mt.Type == "volume" && mt.Name != "" {
+				}
+				for _, mt := range insp.Mounts {
+					if mt.Type == "volume" && mt.Name != "" {
+						if volUnknown[mt.Name] {
+							storageUnknown = 1
+						} else {
 							volBytes += volSizes[mt.Name]
 						}
 					}
@@ -344,6 +458,12 @@ func (m *DockerMonitor) PollOnce() int {
 				if imgName == "" {
 					imgName = "unknown"
 				}
+				labels := insp.Config.Labels
+				if len(labels) == 0 {
+					labels = c.Labels
+				}
+				wkKey := buildWorkloadKey(name, labels)
+
 				var createdPtr *int64
 				if c.Created > 0 {
 					v := c.Created
@@ -361,19 +481,22 @@ func (m *DockerMonitor) PollOnce() int {
 				}
 
 				results <- collectedItem{
-					CID:           cid,
-					ShortID:       shortID,
-					Name:          name,
-					ImageName:     imgName,
-					Status:        status,
-					StartedAtStr:  insp.State.StartedAt,
-					StartedEpoch:  parseDockerTimestamp(insp.State.StartedAt),
-					CreatedEpoch:  createdPtr,
-					RestartCount:  insp.RestartCount,
-					WritableBytes: writable,
-					VolumeBytes:   volBytes,
-					StorageBytes:  writable + volBytes,
-					Stats:         stPtr,
+					CID:            cid,
+					ShortID:        shortID,
+					Name:           name,
+					WorkloadKey:    wkKey,
+					ImageName:      imgName,
+					Status:         status,
+					StartedAtStr:   insp.State.StartedAt,
+					FinishedAtStr:  insp.State.FinishedAt,
+					StartedEpoch:   parseDockerTimestamp(insp.State.StartedAt),
+					CreatedEpoch:   createdPtr,
+					RestartCount:   insp.RestartCount,
+					WritableBytes:  writable,
+					VolumeBytes:    volBytes,
+					StorageBytes:   writable + volBytes,
+					StorageUnknown: storageUnknown,
+					Stats:          stPtr,
 				}
 			}
 		}()
@@ -387,11 +510,11 @@ func (m *DockerMonitor) PollOnce() int {
 	close(results)
 
 	var collected []collectedItem
-	nameCounts := map[string]int{}
+	wkCounts := map[string]int{}
 	liveIDs := map[string]bool{}
 	for it := range results {
 		collected = append(collected, it)
-		nameCounts[it.Name]++
+		wkCounts[it.WorkloadKey]++
 		liveIDs[it.CID] = true
 	}
 
@@ -418,15 +541,17 @@ func (m *DockerMonitor) PollOnce() int {
 		return 0
 	}
 
-	hourTS := (nowTS / 3600) * 3600
 	polled := 0
-
 	for _, it := range collected {
 		prev, exists := existingMap[it.CID]
-		if !exists && nameCounts[it.Name] == 1 {
+		if !exists && wkCounts[it.WorkloadKey] == 1 {
 			var oldCandidates []db.Container
 			for _, ex := range existingMap {
-				if ex.Name == it.Name && !liveIDs[ex.ID] {
+				exWK := ex.Name
+				if ex.WorkloadKey != nil && *ex.WorkloadKey != "" {
+					exWK = *ex.WorkloadKey
+				}
+				if (exWK == it.WorkloadKey || ex.Name == it.Name) && !liveIDs[ex.ID] {
 					oldCandidates = append(oldCandidates, ex)
 				}
 			}
@@ -440,14 +565,14 @@ func (m *DockerMonitor) PollOnce() int {
 					_, _ = tx.Exec(`
 						INSERT INTO hourly_rollups (
 							container_id, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
-							runtime_seconds, cpu_ns_total, peak_cpu_percent, ram_byte_seconds,
-							net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
-							storage_byte_seconds, storage_seconds, counter_resets
+							runtime_seconds, cpu_ns_total, cpu_ns_recovered, peak_cpu_percent, ram_byte_seconds,
+							net_rx_bytes, net_tx_bytes, net_rx_recovered, net_tx_recovered,
+							blk_read_bytes, blk_write_bytes, storage_byte_seconds, storage_seconds, counter_resets
 						)
 						SELECT ?, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
-						       runtime_seconds, cpu_ns_total, peak_cpu_percent, ram_byte_seconds,
-						       net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
-						       storage_byte_seconds, storage_seconds, counter_resets
+						       runtime_seconds, cpu_ns_total, cpu_ns_recovered, peak_cpu_percent, ram_byte_seconds,
+						       net_rx_bytes, net_tx_bytes, net_rx_recovered, net_tx_recovered,
+						       blk_read_bytes, blk_write_bytes, storage_byte_seconds, storage_seconds, counter_resets
 						FROM hourly_rollups WHERE container_id = ?
 						ON CONFLICT(container_id, hour_ts) DO UPDATE SET
 							sample_count = hourly_rollups.sample_count + excluded.sample_count,
@@ -456,10 +581,13 @@ func (m *DockerMonitor) PollOnce() int {
 							gap_count = hourly_rollups.gap_count + excluded.gap_count,
 							runtime_seconds = hourly_rollups.runtime_seconds + excluded.runtime_seconds,
 							cpu_ns_total = hourly_rollups.cpu_ns_total + excluded.cpu_ns_total,
+							cpu_ns_recovered = hourly_rollups.cpu_ns_recovered + excluded.cpu_ns_recovered,
 							peak_cpu_percent = MAX(hourly_rollups.peak_cpu_percent, excluded.peak_cpu_percent),
 							ram_byte_seconds = hourly_rollups.ram_byte_seconds + excluded.ram_byte_seconds,
 							net_rx_bytes = hourly_rollups.net_rx_bytes + excluded.net_rx_bytes,
 							net_tx_bytes = hourly_rollups.net_tx_bytes + excluded.net_tx_bytes,
+							net_rx_recovered = hourly_rollups.net_rx_recovered + excluded.net_rx_recovered,
+							net_tx_recovered = hourly_rollups.net_tx_recovered + excluded.net_tx_recovered,
 							blk_read_bytes = hourly_rollups.blk_read_bytes + excluded.blk_read_bytes,
 							blk_write_bytes = hourly_rollups.blk_write_bytes + excluded.blk_write_bytes,
 							storage_byte_seconds = hourly_rollups.storage_byte_seconds + excluded.storage_byte_seconds,
@@ -473,8 +601,8 @@ func (m *DockerMonitor) PollOnce() int {
 					delete(existingMap, oid)
 				}
 				_, _ = tx.Exec(
-					`UPDATE containers SET id = ?, short_id = ?, image = ?, status = ?, started_at = ?, restart_count = ?, last_seen = ?, deleted_at = NULL WHERE id = ?`,
-					it.CID, it.ShortID, it.ImageName, it.Status, it.StartedAtStr, it.RestartCount, nowTS, oldID,
+					`UPDATE containers SET id = ?, short_id = ?, image = ?, status = ?, started_at = ?, finished_at = ?, workload_key = ?, restart_count = ?, last_seen = ?, deleted_at = NULL WHERE id = ?`,
+					it.CID, it.ShortID, it.ImageName, it.Status, it.StartedAtStr, it.FinishedAtStr, it.WorkloadKey, it.RestartCount, nowTS, oldID,
 				)
 				_, _ = tx.Exec(
 					"INSERT INTO container_events (container_id, timestamp, event_type, details) VALUES (?, ?, 'redeployed', ?)",
@@ -492,9 +620,9 @@ func (m *DockerMonitor) PollOnce() int {
 
 		if !exists {
 			_, _ = tx.Exec(`
-				INSERT INTO containers (id, short_id, name, image, status, created_at, started_at, restart_count, first_seen, last_seen, deleted_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-				it.CID, it.ShortID, it.Name, it.ImageName, it.Status, it.CreatedEpoch, it.StartedAtStr, it.RestartCount, nowTS, nowTS,
+				INSERT INTO containers (id, short_id, name, image, status, created_at, started_at, finished_at, workload_key, restart_count, first_seen, last_seen, deleted_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+				it.CID, it.ShortID, it.Name, it.ImageName, it.Status, it.CreatedEpoch, it.StartedAtStr, it.FinishedAtStr, it.WorkloadKey, it.RestartCount, nowTS, nowTS,
 			)
 			_, _ = tx.Exec(
 				"INSERT INTO container_events (container_id, timestamp, event_type, details) VALUES (?, ?, 'created', ?)",
@@ -506,7 +634,7 @@ func (m *DockerMonitor) PollOnce() int {
 					"INSERT INTO container_events (container_id, timestamp, event_type, details) VALUES (?, ?, 'restarted', ?)",
 					it.CID, nowTS, fmt.Sprintf("Restart count increased %d -> %d", prev.RestartCount, it.RestartCount),
 				)
-			} else if it.Status == "running" && prev.StartedAt != nil && it.StartedAtStr != "" && *prev.StartedAt != it.StartedAtStr {
+			} else if isAliveStatus(it.Status) && prev.StartedAt != nil && it.StartedAtStr != "" && *prev.StartedAt != it.StartedAtStr {
 				_, _ = tx.Exec(
 					"INSERT INTO container_events (container_id, timestamp, event_type, details) VALUES (?, ?, 'restarted', ?)",
 					it.CID, nowTS, fmt.Sprintf("Container StartedAt changed (%s -> %s)", *prev.StartedAt, it.StartedAtStr),
@@ -524,16 +652,19 @@ func (m *DockerMonitor) PollOnce() int {
 				)
 			}
 			_, _ = tx.Exec(
-				`UPDATE containers SET short_id = ?, name = ?, image = ?, status = ?, started_at = ?, restart_count = ?, last_seen = ?, deleted_at = NULL WHERE id = ?`,
-				it.CID, it.Name, it.ImageName, it.Status, it.StartedAtStr, it.RestartCount, nowTS, it.CID,
+				`UPDATE containers SET short_id = ?, name = ?, image = ?, status = ?, started_at = ?, finished_at = ?, workload_key = ?, restart_count = ?, last_seen = ?, deleted_at = NULL WHERE id = ?`,
+				it.CID, it.Name, it.ImageName, it.Status, it.StartedAtStr, it.FinishedAtStr, it.WorkloadKey, it.RestartCount, nowTS, it.CID,
 			)
 		}
 
 		var cpuPctPtr *float64
 		var cpuNSPtr, memBytesPtr, memLimitPtr *int64
 		var netRX, netTX, blkRead, blkWrite, uptime int64
+		var ifJSONStr string
 
 		prevM, hasPrevM := m.lastMetricCache[it.CID]
+		sameBoot := hasPrevM && prevM.StartedAt != nil && it.StartedAtStr != "" && *prevM.StartedAt == it.StartedAtStr
+
 		if it.Status == "running" {
 			if it.StartedEpoch != nil && nowTS >= *it.StartedEpoch {
 				uptime = nowTS - *it.StartedEpoch
@@ -545,129 +676,244 @@ func (m *DockerMonitor) PollOnce() int {
 					t := prevM.Timestamp
 					pTS = &t
 				}
-				pct, ns := extractCPU(it.Stats, pCPU, pTS, nowTS)
+				pct, ns := extractCPU(it.Stats, pCPU, pTS, nowTS, sameBoot)
 				cpuPctPtr = &pct
 				cpuNSPtr = &ns
 				memB, memL := extractMemory(it.Stats)
 				memBytesPtr = &memB
 				memLimitPtr = &memL
-				netRX, netTX = extractNetwork(it.Stats)
+				netRX, netTX, ifJSONStr = extractNetwork(it.Stats)
 				blkRead, blkWrite = extractBlkio(it.Stats)
-
-				if hasPrevM && prevM.CPUTotalNS != nil && ns < *prevM.CPUTotalNS {
-					_, _ = tx.Exec(
-						"INSERT INTO container_events (container_id, timestamp, event_type, details) VALUES (?, ?, 'counter_reset', 'Cumulative CPU counter reset detected')",
-						it.CID, nowTS,
-					)
-				}
+			}
+		} else if it.Status == "paused" && hasPrevM {
+			// Paused container uses no CPU, holds RAM
+			zero := 0.0
+			cpuPctPtr = &zero
+			cpuNSPtr = prevM.CPUTotalNS
+			memBytesPtr = prevM.MemoryBytes
+			memLimitPtr = prevM.MemoryLimitBytes
+			netRX = prevM.NetRXBytes
+			netTX = prevM.NetTXBytes
+			if prevM.InterfacesJSON != nil {
+				ifJSONStr = *prevM.InterfacesJSON
 			}
 		}
 
-		// Incremental hourly_rollups delta
-		var rMonS, rGapS, rRunS, rCPUNS, rRX, rTX, rBR, rBW, rStS int64
-		var rGapC, rResets int
-		var rPeakCPU, rRAMBS, rStBS float64
-		if it.Status == "running" && cpuPctPtr != nil {
-			rPeakCPU = *cpuPctPtr
+		var ifJSONPtr *string
+		if ifJSONStr != "" {
+			ifJSONPtr = &ifJSONStr
 		}
-		if hasPrevM {
-			dt := nowTS - prevM.Timestamp
-			if dt > maxGap {
-				rGapS = dt
-				rGapC = 1
-			} else if dt > 0 {
-				rMonS = dt
-				if it.Status != "deleted" {
-					rStBS = (float64(prevM.StorageBytes+it.StorageBytes) / 2.0) * float64(dt)
-					rStS = dt
-				}
-				if it.Status == "running" {
-					rRunS = dt
-					sameBoot := prevM.Status == "running" && prevM.StartedAt != nil && *prevM.StartedAt == it.StartedAtStr
-					if cpuNSPtr != nil {
-						if sameBoot && prevM.CPUTotalNS != nil && *cpuNSPtr >= *prevM.CPUTotalNS {
-							rCPUNS = *cpuNSPtr - *prevM.CPUTotalNS
-						} else {
-							if sameBoot && prevM.CPUTotalNS != nil && *cpuNSPtr < *prevM.CPUTotalNS {
-								rResets = 1
-							}
-							rCPUNS = *cpuNSPtr
-						}
+
+		// Incremental hourly_rollups split proportionally across hour boundaries (LOGIC.md Section 5)
+		if hasPrevM && nowTS > prevM.Timestamp {
+			tPrev := prevM.Timestamp
+			dt := nowTS - tPrev
+			isGap := dt > maxGap
+
+			var dCPUMon, dCPURec, dRXMon, dRXRec, dTXMon, dTXRec, dBR, dBW int64
+			var dRAMBS, dStBS float64
+			var dRunS, dStS int64
+			var dResets int
+			var peakCPU float64
+			if it.Status == "running" && cpuPctPtr != nil {
+				peakCPU = *cpuPctPtr
+			}
+
+			// Cumulative counter deltas (sameBoot uses started_at ONLY)
+			var cCPU, cRX, cTX, cBR, cBW int64
+			if cpuNSPtr != nil {
+				if sameBoot && prevM.CPUTotalNS != nil {
+					if *cpuNSPtr >= *prevM.CPUTotalNS {
+						cCPU = *cpuNSPtr - *prevM.CPUTotalNS
+					} else {
+						dResets = 1 // anomaly: add 0 and flag
 					}
-					if memBytesPtr != nil {
-						avgM := float64(*memBytesPtr)
-						if prevM.Status == "running" && prevM.MemoryBytes != nil {
-							avgM = (float64(*prevM.MemoryBytes) + float64(*memBytesPtr)) / 2.0
-						}
-						rRAMBS = avgM * float64(dt)
-					}
-					delta := func(c, p int64) int64 {
-						if sameBoot && c >= p {
-							return c - p
-						}
-						return c
-					}
-					rRX = delta(netRX, prevM.NetRXBytes)
-					rTX = delta(netTX, prevM.NetTXBytes)
-					rBR = delta(blkRead, prevM.BlkReadBytes)
-					rBW = delta(blkWrite, prevM.BlkWriteBytes)
+				} else if !sameBoot {
+					cCPU = *cpuNSPtr
 				}
 			}
+			drx, dtx, netAnom := deltaInterfaces(ifJSONPtr, prevM.InterfacesJSON, netRX, netTX, prevM.NetRXBytes, prevM.NetTXBytes, sameBoot)
+			cRX, cTX = drx, dtx
+			if netAnom {
+				dResets = 1
+			}
+			if sameBoot {
+				if blkRead >= prevM.BlkReadBytes {
+					cBR = blkRead - prevM.BlkReadBytes
+				}
+				if blkWrite >= prevM.BlkWriteBytes {
+					cBW = blkWrite - prevM.BlkWriteBytes
+				}
+			} else {
+				cBR, cBW = blkRead, blkWrite
+			}
+
+			if isGap {
+				dCPURec = cCPU
+				dRXRec = cRX
+				dTXRec = cTX
+			} else {
+				dCPUMon = cCPU
+				dRXMon = cRX
+				dTXMon = cTX
+				dBR = cBR
+				dBW = cBW
+
+				// Alive runtime & RAM clipped to [started_at, finished_at]
+				endT := nowTS
+				if !isAliveStatus(it.Status) {
+					if fin := parseDockerTimestamp(it.FinishedAtStr); fin != nil {
+						endT = *fin
+					}
+				}
+				startT := tPrev
+				if it.StartedEpoch != nil && *it.StartedEpoch > startT {
+					startT = *it.StartedEpoch
+				}
+				if endT > nowTS {
+					endT = nowTS
+				}
+				if endT > startT {
+					aliveDT := endT - startT
+					dRunS = aliveDT
+					var avgMem float64
+					pAlive := isAliveStatus(prevM.Status) && prevM.MemoryBytes != nil
+					cAlive := isAliveStatus(it.Status) && memBytesPtr != nil
+					if pAlive && cAlive && sameBoot {
+						avgMem = (float64(*prevM.MemoryBytes) + float64(*memBytesPtr)) / 2.0
+					} else if cAlive {
+						avgMem = float64(*memBytesPtr)
+					} else if pAlive {
+						avgMem = float64(*prevM.MemoryBytes)
+					}
+					dRAMBS = avgMem * float64(aliveDT)
+				}
+
+				if it.Status != "deleted" && prevM.Status != "deleted" && it.StorageUnknown == 0 && prevM.StorageUnknown == 0 {
+					dStBS = (float64(prevM.StorageBytes+it.StorageBytes) / 2.0) * float64(dt)
+					dStS = dt
+				}
+			}
+
+			// Split [tPrev, nowTS] across hour boundaries proportionally
+			cur := tPrev
+			for cur < nowTS {
+				hStart := (cur / 3600) * 3600
+				hEnd := hStart + 3600
+				if hEnd > nowTS {
+					hEnd = nowTS
+				}
+				seg := hEnd - cur
+				frac := float64(seg) / float64(dt)
+
+				var monSeg, gapSeg int64
+				var gapC, sampC, rstC int
+				if isGap {
+					gapSeg = seg
+					if hEnd == nowTS {
+						gapC = 1
+					}
+				} else {
+					monSeg = seg
+				}
+				if hEnd == nowTS {
+					sampC = 1
+					rstC = dResets
+				}
+				_, _ = tx.Exec(`
+					INSERT INTO hourly_rollups (
+						container_id, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
+						runtime_seconds, cpu_ns_total, cpu_ns_recovered, peak_cpu_percent, ram_byte_seconds,
+						net_rx_bytes, net_tx_bytes, net_rx_recovered, net_tx_recovered,
+						blk_read_bytes, blk_write_bytes, storage_byte_seconds, storage_seconds, counter_resets
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(container_id, hour_ts) DO UPDATE SET
+						sample_count = hourly_rollups.sample_count + excluded.sample_count,
+						monitored_seconds = hourly_rollups.monitored_seconds + excluded.monitored_seconds,
+						gap_seconds = hourly_rollups.gap_seconds + excluded.gap_seconds,
+						gap_count = hourly_rollups.gap_count + excluded.gap_count,
+						runtime_seconds = hourly_rollups.runtime_seconds + excluded.runtime_seconds,
+						cpu_ns_total = hourly_rollups.cpu_ns_total + excluded.cpu_ns_total,
+						cpu_ns_recovered = hourly_rollups.cpu_ns_recovered + excluded.cpu_ns_recovered,
+						peak_cpu_percent = MAX(hourly_rollups.peak_cpu_percent, excluded.peak_cpu_percent),
+						ram_byte_seconds = hourly_rollups.ram_byte_seconds + excluded.ram_byte_seconds,
+						net_rx_bytes = hourly_rollups.net_rx_bytes + excluded.net_rx_bytes,
+						net_tx_bytes = hourly_rollups.net_tx_bytes + excluded.net_tx_bytes,
+						net_rx_recovered = hourly_rollups.net_rx_recovered + excluded.net_rx_recovered,
+						net_tx_recovered = hourly_rollups.net_tx_recovered + excluded.net_tx_recovered,
+						blk_read_bytes = hourly_rollups.blk_read_bytes + excluded.blk_read_bytes,
+						blk_write_bytes = hourly_rollups.blk_write_bytes + excluded.blk_write_bytes,
+						storage_byte_seconds = hourly_rollups.storage_byte_seconds + excluded.storage_byte_seconds,
+						storage_seconds = hourly_rollups.storage_seconds + excluded.storage_seconds,
+						counter_resets = hourly_rollups.counter_resets + excluded.counter_resets`,
+					it.CID, hStart, sampC, monSeg, gapSeg, gapC,
+					int64(float64(dRunS)*frac+0.5),
+					int64(float64(dCPUMon)*frac+0.5),
+					int64(float64(dCPURec)*frac+0.5),
+					peakCPU,
+					dRAMBS*frac,
+					int64(float64(dRXMon)*frac+0.5),
+					int64(float64(dTXMon)*frac+0.5),
+					int64(float64(dRXRec)*frac+0.5),
+					int64(float64(dTXRec)*frac+0.5),
+					int64(float64(dBR)*frac+0.5),
+					int64(float64(dBW)*frac+0.5),
+					dStBS*frac,
+					int64(float64(dStS)*frac+0.5),
+					rstC,
+				)
+				cur = hEnd
+			}
+		} else {
+			// First sample for this container
+			hStart := (nowTS / 3600) * 3600
+			var pk float64
+			if it.Status == "running" && cpuPctPtr != nil {
+				pk = *cpuPctPtr
+			}
+			_, _ = tx.Exec(`
+				INSERT INTO hourly_rollups (container_id, hour_ts, sample_count, peak_cpu_percent)
+				VALUES (?, ?, 1, ?)
+				ON CONFLICT(container_id, hour_ts) DO UPDATE SET
+					sample_count = hourly_rollups.sample_count + 1,
+					peak_cpu_percent = MAX(hourly_rollups.peak_cpu_percent, excluded.peak_cpu_percent)`,
+				it.CID, hStart, pk,
+			)
 		}
 
 		_, _ = tx.Exec(`
 			INSERT INTO metrics (
-				container_id, timestamp, status, started_at, restart_count,
+				container_id, timestamp, status, started_at, finished_at, restart_count,
 				cpu_percent, cpu_total_ns, memory_bytes, memory_limit_bytes,
 				net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
-				storage_bytes, writable_bytes, volume_bytes, uptime_seconds
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			it.CID, nowTS, it.Status, it.StartedAtStr, it.RestartCount,
+				storage_bytes, writable_bytes, volume_bytes, uptime_seconds,
+				interfaces_json, storage_unknown
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			it.CID, nowTS, it.Status, it.StartedAtStr, it.FinishedAtStr, it.RestartCount,
 			cpuPctPtr, cpuNSPtr, memBytesPtr, memLimitPtr,
 			netRX, netTX, blkRead, blkWrite,
 			it.StorageBytes, it.WritableBytes, it.VolumeBytes, uptime,
-		)
-
-		_, _ = tx.Exec(`
-			INSERT INTO hourly_rollups (
-				container_id, hour_ts, sample_count, monitored_seconds, gap_seconds, gap_count,
-				runtime_seconds, cpu_ns_total, peak_cpu_percent, ram_byte_seconds,
-				net_rx_bytes, net_tx_bytes, blk_read_bytes, blk_write_bytes,
-				storage_byte_seconds, storage_seconds, counter_resets
-			) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(container_id, hour_ts) DO UPDATE SET
-				sample_count = hourly_rollups.sample_count + 1,
-				monitored_seconds = hourly_rollups.monitored_seconds + excluded.monitored_seconds,
-				gap_seconds = hourly_rollups.gap_seconds + excluded.gap_seconds,
-				gap_count = hourly_rollups.gap_count + excluded.gap_count,
-				runtime_seconds = hourly_rollups.runtime_seconds + excluded.runtime_seconds,
-				cpu_ns_total = hourly_rollups.cpu_ns_total + excluded.cpu_ns_total,
-				peak_cpu_percent = MAX(hourly_rollups.peak_cpu_percent, excluded.peak_cpu_percent),
-				ram_byte_seconds = hourly_rollups.ram_byte_seconds + excluded.ram_byte_seconds,
-				net_rx_bytes = hourly_rollups.net_rx_bytes + excluded.net_rx_bytes,
-				net_tx_bytes = hourly_rollups.net_tx_bytes + excluded.net_tx_bytes,
-				blk_read_bytes = hourly_rollups.blk_read_bytes + excluded.blk_read_bytes,
-				blk_write_bytes = hourly_rollups.blk_write_bytes + excluded.blk_write_bytes,
-				storage_byte_seconds = hourly_rollups.storage_byte_seconds + excluded.storage_byte_seconds,
-				storage_seconds = hourly_rollups.storage_seconds + excluded.storage_seconds,
-				counter_resets = hourly_rollups.counter_resets + excluded.counter_resets`,
-			it.CID, hourTS, rMonS, rGapS, rGapC, rRunS, rCPUNS, rPeakCPU, rRAMBS,
-			rRX, rTX, rBR, rBW, rStBS, rStS, rResets,
+			ifJSONPtr, it.StorageUnknown,
 		)
 
 		startedCopy := it.StartedAtStr
+		finishedCopy := it.FinishedAtStr
 		m.lastMetricCache[it.CID] = db.Metric{
-			ContainerID:   it.CID,
-			Timestamp:     nowTS,
-			Status:        it.Status,
-			StartedAt:     &startedCopy,
-			CPUTotalNS:    cpuNSPtr,
-			MemoryBytes:   memBytesPtr,
-			NetRXBytes:    netRX,
-			NetTXBytes:    netTX,
-			BlkReadBytes:  blkRead,
-			BlkWriteBytes: blkWrite,
-			StorageBytes:  it.StorageBytes,
+			ContainerID:      it.CID,
+			Timestamp:        nowTS,
+			Status:           it.Status,
+			StartedAt:        &startedCopy,
+			FinishedAt:       &finishedCopy,
+			CPUTotalNS:       cpuNSPtr,
+			MemoryBytes:      memBytesPtr,
+			MemoryLimitBytes: memLimitPtr,
+			NetRXBytes:       netRX,
+			NetTXBytes:       netTX,
+			BlkReadBytes:     blkRead,
+			BlkWriteBytes:    blkWrite,
+			StorageBytes:     it.StorageBytes,
+			InterfacesJSON:   ifJSONPtr,
+			StorageUnknown:   it.StorageUnknown,
 		}
 		polled++
 	}

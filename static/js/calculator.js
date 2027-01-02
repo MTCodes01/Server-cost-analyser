@@ -237,6 +237,8 @@ async function runCalculation() {
             <td></td>
             <td>${formatINR(r.total_expense)}</td>
         </tr>
+        ${r.fully_loaded !== undefined ? `<tr><td>Fully loaded (incl. idle server)</td><td>${estTag}</td><td><strong>${formatINR(r.fully_loaded)}</strong></td></tr>` : ""}
+        ${r.list_price !== undefined ? `<tr><td>List price (rate card)</td><td>${estTag}</td><td><strong>${formatINR(r.list_price)}</strong></td></tr>` : ""}
     `;
 
     panel.classList.remove("hidden");

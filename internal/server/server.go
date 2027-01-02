@@ -286,19 +286,21 @@ func (s *Server) handleAPIDashboard(w http.ResponseWriter, _ *http.Request, _ *a
 	}
 
 	nowTS := time.Now().Unix()
-	nowUTC := time.Unix(nowTS, 0).UTC()
-	monthStart := time.Date(nowUTC.Year(), nowUTC.Month(), 1, 0, 0, 0, 0, time.UTC).Unix()
-	lookbackStart := nowTS - 86400
+	tzName := s.store.GetTextSettings()["billing_timezone"]
+	loc, err := time.LoadLocation(tzName)
+	if err != nil || loc == nil {
+		loc = time.UTC
+	}
+	nowLocal := time.Unix(nowTS, 0).In(loc)
+	monthStart := time.Date(nowLocal.Year(), nowLocal.Month(), 1, 0, 0, 0, 0, loc).Unix()
 
 	containers, _ := s.store.GetAllContainers()
 	latestMap, _ := s.store.GetLatestMetricsMap()
 	hb, _ := s.store.GetLatestHeartbeat()
 
-	recent, _ := cost.CalculateAllContainersCost(s.store, lookbackStart, nowTS)
+	forecast, _ := cost.CalculateForecast(s.store, nowTS)
 	var mtd *cost.AllCostsResult
-	if monthStart == lookbackStart {
-		mtd = recent
-	} else if s.mtdCache != nil && time.Since(s.mtdCacheAt) < 120*time.Second {
+	if s.mtdCache != nil && time.Since(s.mtdCacheAt) < 120*time.Second {
 		mtd = s.mtdCache
 	} else {
 		mtd, _ = cost.CalculateAllContainersCost(s.store, monthStart, nowTS)
@@ -307,7 +309,6 @@ func (s *Server) handleAPIDashboard(w http.ResponseWriter, _ *http.Request, _ *a
 	}
 
 	rows := make([]map[string]any, 0, len(containers))
-	var totalEstMonthly float64
 	var runningCount int
 	var mostExp, leastExp map[string]any
 	var mostVal, leastVal float64
@@ -318,12 +319,9 @@ func (s *Server) handleAPIDashboard(w http.ResponseWriter, _ *http.Request, _ *a
 		}
 		latest := latestMap[c.ID]
 		var estMo float64
-		if recent != nil && c.Status != "deleted" {
-			if rc, ok := recent.Containers[c.ID]; ok && rc.MonitoredSeconds > 0 {
-				estMo = math.Round(((rc.TotalExpenseRaw/float64(rc.MonitoredSeconds))*cost.SecondsPerMonth)*100) / 100
-			}
+		if forecast != nil && c.Status != "deleted" {
+			estMo = forecast.ContainerMonthly[c.ID]
 		}
-		totalEstMonthly += estMo
 		var mtdCost float64
 		if mtd != nil {
 			mtdCost = mtd.Containers[c.ID].TotalExpense
@@ -361,15 +359,25 @@ func (s *Server) handleAPIDashboard(w http.ResponseWriter, _ *http.Request, _ *a
 		}
 	}
 
-	var totalMTD float64
+	var totalMTD, unallocMTD, estMonthly, estUnalloc float64
+	var provisional bool
 	if mtd != nil {
 		totalMTD = mtd.TotalServerExpense
+		unallocMTD = mtd.UnallocatedExpense
+	}
+	if forecast != nil {
+		estMonthly = forecast.EstimatedMonthlyExpense
+		estUnalloc = forecast.EstimatedUnallocated
+		provisional = forecast.Provisional
 	}
 	payload := map[string]any{
 		"total_containers":          len(containers),
 		"running_containers":        runningCount,
 		"total_server_expense_mtd":  totalMTD,
-		"estimated_monthly_expense": math.Round(totalEstMonthly*100) / 100,
+		"unallocated_expense_mtd":   unallocMTD,
+		"estimated_monthly_expense": estMonthly,
+		"estimated_unallocated":     estUnalloc,
+		"provisional":               provisional,
 		"most_expensive":            mostExp,
 		"least_expensive":           leastExp,
 		"containers":                rows,
@@ -522,47 +530,62 @@ func (s *Server) handleAPIContainerDetails(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleAPISettings(w http.ResponseWriter, r *http.Request, _ *auth.SessionData) {
 	if r.Method == http.MethodGet {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"settings": s.store.GetSettings(),
-			"labels":   config.SettingLabels,
-			"defaults": config.DefaultSettings,
+			"settings":      s.store.GetSettings(),
+			"text_settings": s.store.GetTextSettings(),
+			"labels":        config.SettingLabels,
+			"defaults":      config.DefaultSettings,
 		})
 		return
 	}
-	var payload map[string]float64
-	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+	var raw map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON payload"})
 		return
 	}
 	cleaned := map[string]float64{}
-	for k, v := range payload {
+	cleanedText := map[string]string{}
+	for k, v := range raw {
+		if _, ok := config.DefaultTextSettings[k]; ok {
+			if str, ok := v.(string); ok {
+				cleanedText[k] = strings.TrimSpace(str)
+			}
+			continue
+		}
 		if _, ok := config.DefaultSettings[k]; !ok {
 			continue
 		}
-		if v < 0 {
+		num, ok := v.(float64)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid numeric value for " + k})
+			return
+		}
+		if num < 0 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": k + " cannot be negative"})
 			return
 		}
-		if k == "poll_interval_seconds" && (v < 10 || v > 300) {
+		if k == "poll_interval_seconds" && (num < 10 || num > 300) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "poll_interval_seconds must be between 10 and 300"})
 			return
 		}
-		cleaned[k] = v
+		cleaned[k] = num
 	}
 	updated := s.store.UpdateSettings(cleaned)
+	updatedText := s.store.UpdateTextSettings(cleanedText)
 	s.dashMu.Lock()
 	s.dashCache = nil
 	s.mtdCache = nil
 	s.dashMu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"settings": updated, "message": "Settings saved"})
+	writeJSON(w, http.StatusOK, map[string]any{"settings": updated, "text_settings": updatedText, "message": "Settings saved"})
 }
 
 func (s *Server) handleAPISettingsReset(w http.ResponseWriter, _ *http.Request, _ *auth.SessionData) {
 	updated := s.store.ResetSettings()
+	updatedText := s.store.UpdateTextSettings(config.DefaultTextSettings)
 	s.dashMu.Lock()
 	s.dashCache = nil
 	s.mtdCache = nil
 	s.dashMu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"settings": updated, "message": "Settings reset to defaults"})
+	writeJSON(w, http.StatusOK, map[string]any{"settings": updated, "text_settings": updatedText, "message": "Settings reset to defaults"})
 }
 
 // -------------------- Admin API Management --------------------
