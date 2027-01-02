@@ -100,6 +100,30 @@
 </div>
 
 <div class="panel">
+    <div class="panel-header">
+        <h2 class="panel-title">Cost Breakdown (Selected Period)</h2>
+        <div style="display:flex; gap:8px;">
+            <span class="tag-measured">Actual Usage</span>
+            <span class="tag-estimated">Infrastructure Allocation</span>
+        </div>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Cost Category</th>
+                    <th>Type</th>
+                    <th>Amount</th>
+                </tr>
+            </thead>
+            <tbody id="detail-cost-tbody">
+                <tr><td colspan="3" class="muted">Loading breakdown...</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="panel">
     <div class="panel-header"><h2 class="panel-title">Lifecycle &amp; Restart Events</h2></div>
     <div class="table-wrap">
         <table>

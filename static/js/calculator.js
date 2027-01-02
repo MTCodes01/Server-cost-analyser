@@ -216,12 +216,17 @@ async function runCalculation() {
         ["Total network received", measuredTag, `${formatNum(r.net_rx_gb, 4)} GB`],
         ["Total network transmitted", measuredTag, `${formatNum(r.net_tx_gb, 4)} GB`],
         ["Storage consumed", measuredTag, `${formatNum(r.storage_gb, 4)} GB`],
-        ["CPU expense", measuredTag, formatINR(r.cpu_expense)],
-        ["RAM expense", measuredTag, formatINR(r.ram_expense)],
-        ["Network expense", measuredTag, formatINR(r.network_expense)],
-        ["Storage expense", measuredTag, formatINR(r.storage_expense)],
+        ["CPU usage cost", measuredTag, formatINR(r.cpu_expense)],
+        ["RAM usage cost", measuredTag, formatINR(r.ram_expense)],
+        ["Network usage cost", measuredTag, formatINR(r.network_expense)],
+        ["Storage usage cost", measuredTag, formatINR(r.storage_expense)],
+        ["Total actual usage cost", measuredTag, `<strong>${formatINR(r.actual_usage_cost ?? r.direct_expense)}</strong>`],
         ["Electricity allocation", estTag, formatINR(r.electricity_allocation)],
-        ["Infrastructure overhead", estTag, formatINR(r.infrastructure_overhead)],
+        ["Hardware depreciation allocation", estTag, formatINR(r.hardware_depreciation_allocation ?? 0)],
+        ["Internet expense allocation", estTag, formatINR(r.internet_expense_allocation ?? 0)],
+        ["Other infrastructure allocation", estTag, formatINR(r.other_infrastructure_allocation ?? 0)],
+        ["Additional overhead", estTag, formatINR(r.overhead_percent_amount ?? 0)],
+        ["Total infrastructure allocation", estTag, `<strong>${formatINR(r.infrastructure_allocation ?? r.infrastructure_overhead)}</strong>`],
     ];
 
     const tbody = document.getElementById("calc-results-tbody");
@@ -233,12 +238,10 @@ async function runCalculation() {
         </tr>
     `).join("") + `
         <tr class="total-row">
-            <td>Total hosting expense</td>
+            <td>Total hosting cost</td>
             <td></td>
             <td>${formatINR(r.total_expense)}</td>
         </tr>
-        ${r.fully_loaded !== undefined ? `<tr><td>Fully loaded (incl. idle server)</td><td>${estTag}</td><td><strong>${formatINR(r.fully_loaded)}</strong></td></tr>` : ""}
-        ${r.list_price !== undefined ? `<tr><td>List price (rate card)</td><td>${estTag}</td><td><strong>${formatINR(r.list_price)}</strong></td></tr>` : ""}
     `;
 
     panel.classList.remove("hidden");

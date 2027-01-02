@@ -4,31 +4,31 @@
 <div class="page-header">
     <div>
         <h1 class="page-title">Server &amp; Container Overview</h1>
-        <p class="page-subtitle">Real-time Docker resource usage and estimated hosting costs</p>
+        <p class="page-subtitle">Real-time Docker resource usage, direct usage costs, and shared infrastructure allocations</p>
     </div>
     <a href="/calculator" class="btn">Open Date Range Calculator</a>
 </div>
 
 <div class="cards-grid">
     <div class="card">
-        <div class="card-label">Total Containers</div>
-        <div class="card-value" id="stat-total">-</div>
-        <div class="card-sub">Includes stopped &amp; archived</div>
+        <div class="card-label">Total / Running</div>
+        <div class="card-value"><span id="stat-total">-</span> / <span id="stat-running">-</span></div>
+        <div class="card-sub">Discovered / active containers</div>
     </div>
     <div class="card">
-        <div class="card-label">Running Containers</div>
-        <div class="card-value" id="stat-running">-</div>
-        <div class="card-sub">Currently active</div>
+        <div class="card-label">Actual Usage (Monthly Est.)</div>
+        <div class="card-value" id="stat-est-actual">-</div>
+        <div class="card-sub" id="stat-mtd-actual">MTD: -</div>
     </div>
     <div class="card">
-        <div class="card-label">Total Server Expense (MTD)</div>
-        <div class="card-value" id="stat-mtd">-</div>
-        <div class="card-sub">Month-to-date measured + allocated</div>
+        <div class="card-label">Infrastructure (Monthly)</div>
+        <div class="card-value" id="stat-est-infra">-</div>
+        <div class="card-sub" id="stat-infra-sub">Allocated: - · Unalloc: -</div>
     </div>
     <div class="card">
-        <div class="card-label">Estimated Monthly Expense</div>
+        <div class="card-label">Total Monthly Hosting</div>
         <div class="card-value" id="stat-est-monthly">-</div>
-        <div class="card-sub">Projected from last 24h run rate</div>
+        <div class="card-sub" id="stat-mtd">MTD: -</div>
     </div>
     <div class="card">
         <div class="card-label">Most Expensive Container</div>
@@ -45,7 +45,7 @@
 <div class="panel">
     <div class="panel-header">
         <h2 class="panel-title">All Containers</h2>
-        <span class="muted">Click any container to view historical graphs &amp; lifetime cost</span>
+        <span class="muted">Click any container to view historical graphs &amp; full cost breakdown</span>
     </div>
     <div class="table-wrap">
         <table>
@@ -55,11 +55,13 @@
                     <th class="sortable" data-sort="status">Status <span class="sort-indicator">↕</span></th>
                     <th class="sortable" data-sort="cpu_percent">CPU <span class="sort-indicator">↕</span></th>
                     <th class="sortable" data-sort="memory_gb">RAM <span class="sort-indicator">↕</span></th>
-                    <th class="sortable" data-sort="estimated_monthly_cost">Monthly Cost (Est.) <span class="sort-indicator">↕</span></th>
+                    <th class="sortable" data-sort="actual_usage_cost">Actual Usage <span class="sort-indicator">↕</span></th>
+                    <th class="sortable" data-sort="infrastructure_allocation">Infra Allocation <span class="sort-indicator">↕</span></th>
+                    <th class="sortable active-sort" data-sort="estimated_monthly_cost">Monthly Cost (Est.) <span class="sort-indicator">▼</span></th>
                 </tr>
             </thead>
             <tbody id="containers-tbody">
-                <tr><td colspan="5" class="muted">Loading containers...</td></tr>
+                <tr><td colspan="7" class="muted">Loading containers...</td></tr>
             </tbody>
         </table>
     </div>

@@ -650,25 +650,31 @@ func formatCostPayload(cid, name string, startTS, endTS int64, res *cost.Contain
 	}
 	if breakdown {
 		out["cost"] = map[string]any{
-			"cpu":            res.CPUExpense,
-			"ram":            res.RAMExpense,
-			"network":        res.NetworkExpense,
-			"storage":        res.StorageExpense,
-			"electricity":    res.ElectricityAllocation,
-			"infrastructure": res.InfrastructureOverhead,
-			"total":          res.TotalExpense,
-			"fully_loaded":   res.FullyLoadedExpense,
-			"list_price":     res.ListPrice,
-			"currency":       "INR",
+			"cpu":                   res.CPUExpense,
+			"ram":                   res.RAMExpense,
+			"network":               res.NetworkExpense,
+			"storage":               res.StorageExpense,
+			"actual_usage_total":    res.ActualUsageCost,
+			"electricity":           res.ElectricityAllocation,
+			"hardware_depreciation": res.HardwareDepreciationAllocation,
+			"internet":              res.InternetExpenseAllocation,
+			"other_infrastructure":  res.OtherInfraAllocation,
+			"additional_overhead":   res.OverheadPercentAmount,
+			"infrastructure":        res.InfrastructureAllocation,
+			"total":                 res.TotalExpense,
+			"fully_loaded":          res.FullyLoadedExpense,
+			"list_price":            res.ListPrice,
+			"currency":              "INR",
 		}
 	} else {
 		out["cost"] = map[string]any{"total": res.TotalExpense, "currency": "INR"}
 	}
 	out["monitoring"] = map[string]any{
-		"coverage_percent": res.DataCoveragePercent,
-		"gap_count":        res.GapCount,
-		"gap_hours":        res.GapHours,
-		"data_complete":    res.GapCount == 0 && res.DataCoveragePercent >= 99.0,
+		"coverage_percent":          res.DataCoveragePercent,
+		"gap_count":                 res.GapCount,
+		"gap_hours":                 res.GapHours,
+		"using_historical_settings": res.UsingHistoricalSettings,
+		"data_complete":             res.GapCount == 0 && res.DataCoveragePercent >= 99.0,
 	}
 	return out
 }

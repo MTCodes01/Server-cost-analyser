@@ -318,9 +318,14 @@ func (s *Server) handleAPIDashboard(w http.ResponseWriter, _ *http.Request, _ *a
 			runningCount++
 		}
 		latest := latestMap[c.ID]
-		var estMo float64
+		var estAct, estInf, estMo, sharePct float64
 		if forecast != nil && c.Status != "deleted" {
-			estMo = forecast.ContainerMonthly[c.ID]
+			if fi, ok := forecast.Containers[c.ID]; ok {
+				estAct = fi.ActualUsageCost
+				estInf = fi.InfrastructureAllocation
+				estMo = fi.TotalMonthlyCost
+				sharePct = fi.ResourceSharePercent
+			}
 		}
 		var mtdCost float64
 		if mtd != nil {
@@ -336,15 +341,18 @@ func (s *Server) handleAPIDashboard(w http.ResponseWriter, _ *http.Request, _ *a
 			ramPtr = &v
 		}
 		row := map[string]any{
-			"id":                     c.ID,
-			"short_id":               c.ShortID,
-			"name":                   c.Name,
-			"image":                  c.Image,
-			"status":                 c.Status,
-			"cpu_percent":            cpuPtr,
-			"memory_gb":              ramPtr,
-			"mtd_cost":               mtdCost,
-			"estimated_monthly_cost": estMo,
+			"id":                        c.ID,
+			"short_id":                  c.ShortID,
+			"name":                      c.Name,
+			"image":                     c.Image,
+			"status":                    c.Status,
+			"cpu_percent":               cpuPtr,
+			"memory_gb":                 ramPtr,
+			"actual_usage_cost":         estAct,
+			"infrastructure_allocation": estInf,
+			"estimated_monthly_cost":    estMo,
+			"resource_share_percent":    sharePct,
+			"mtd_cost":                  mtdCost,
 		}
 		rows = append(rows, row)
 		if c.Status != "deleted" {
@@ -359,29 +367,42 @@ func (s *Server) handleAPIDashboard(w http.ResponseWriter, _ *http.Request, _ *a
 		}
 	}
 
-	var totalMTD, unallocMTD, estMonthly, estUnalloc float64
+	var totalActualMTD, totalInfraMTD, allocInfraMTD, unallocMTD, totalMTD float64
+	var estActual, estInfra, estAlloc, estMonthly, estUnalloc float64
 	var provisional bool
 	if mtd != nil {
-		totalMTD = mtd.TotalServerExpense
+		totalActualMTD = mtd.TotalActualUsageExpense
+		totalInfraMTD = mtd.TotalInfrastructureExpense
+		allocInfraMTD = mtd.AllocatedInfrastructure
 		unallocMTD = mtd.UnallocatedExpense
+		totalMTD = mtd.TotalServerExpense
 	}
 	if forecast != nil {
+		estActual = forecast.EstimatedActualUsage
+		estInfra = forecast.EstimatedInfrastructure
+		estAlloc = forecast.EstimatedAllocated
 		estMonthly = forecast.EstimatedMonthlyExpense
 		estUnalloc = forecast.EstimatedUnallocated
 		provisional = forecast.Provisional
 	}
 	payload := map[string]any{
-		"total_containers":          len(containers),
-		"running_containers":        runningCount,
-		"total_server_expense_mtd":  totalMTD,
-		"unallocated_expense_mtd":   unallocMTD,
-		"estimated_monthly_expense": estMonthly,
-		"estimated_unallocated":     estUnalloc,
-		"provisional":               provisional,
-		"most_expensive":            mostExp,
-		"least_expensive":           leastExp,
-		"containers":                rows,
-		"heartbeat":                 hb,
+		"total_containers":             len(containers),
+		"running_containers":           runningCount,
+		"total_actual_usage_mtd":       totalActualMTD,
+		"total_infrastructure_mtd":     totalInfraMTD,
+		"allocated_infrastructure_mtd": allocInfraMTD,
+		"unallocated_expense_mtd":      unallocMTD,
+		"total_server_expense_mtd":     totalMTD,
+		"estimated_actual_usage":       estActual,
+		"estimated_infrastructure":     estInfra,
+		"estimated_allocated":          estAlloc,
+		"estimated_monthly_expense":    estMonthly,
+		"estimated_unallocated":        estUnalloc,
+		"provisional":                  provisional,
+		"most_expensive":               mostExp,
+		"least_expensive":              leastExp,
+		"containers":                   rows,
+		"heartbeat":                    hb,
 	}
 	s.dashCache = payload
 	s.dashCacheAt = time.Now()

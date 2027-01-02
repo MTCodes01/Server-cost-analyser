@@ -170,6 +170,28 @@ async function loadContainerDetails() {
         cs.map(b => b.total_cost_with_overhead)
     );
 
+    const detailBody = document.getElementById("detail-cost-tbody");
+    if (detailBody && rc) {
+        const mTag = `<span class="tag-measured">Actual Usage</span>`;
+        const eTag = `<span class="tag-estimated">Infra Allocation</span>`;
+        const rows = [
+            ["CPU usage cost", mTag, formatINR(rc.cpu_expense || 0)],
+            ["RAM usage cost", mTag, formatINR(rc.ram_expense || 0)],
+            ["Network usage cost", mTag, formatINR(rc.network_expense || 0)],
+            ["Storage usage cost", mTag, formatINR(rc.storage_expense || 0)],
+            ["Total actual usage cost", mTag, formatINR(rc.actual_usage_cost ?? rc.direct_expense ?? 0)],
+            ["Electricity allocation", eTag, formatINR(rc.electricity_allocation || 0)],
+            ["Hardware depreciation allocation", eTag, formatINR(rc.hardware_depreciation_allocation || 0)],
+            ["Internet expense allocation", eTag, formatINR(rc.internet_expense_allocation || 0)],
+            ["Other infrastructure allocation", eTag, formatINR(rc.other_infrastructure_allocation || 0)],
+            ["Additional overhead", eTag, formatINR(rc.overhead_percent_amount || 0)],
+            ["Total infrastructure allocation", eTag, formatINR(rc.infrastructure_allocation ?? rc.infrastructure_overhead ?? 0)],
+        ];
+        detailBody.innerHTML = rows.map(([k, tag, v]) => `
+            <tr><td>${k}</td><td>${tag}</td><td><strong>${v}</strong></td></tr>
+        `).join("") + `<tr class="total-row"><td>Total hosting cost</td><td></td><td>${formatINR(rc.total_expense || 0)}</td></tr>`;
+    }
+
     const eventsTbody = document.getElementById("events-tbody");
     const events = data.events || [];
     if (events.length === 0) {

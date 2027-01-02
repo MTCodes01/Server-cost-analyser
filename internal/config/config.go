@@ -46,9 +46,9 @@ var DefaultSettings = map[string]float64{
 	"cpu_capacity":                  0.0,
 	"ram_capacity_gb":               0.0,
 	"disk_capacity_gb":              0.0,
-	"weight_cpu":                    0.60,
-	"weight_ram":                    0.30,
-	"weight_disk":                   0.10,
+	"weight_cpu":                    0.40,
+	"weight_ram":                    0.40,
+	"weight_disk":                   0.20,
 	"forecast_window_days":          7.0,
 	"poll_interval_seconds":         float64(DefaultPollInterval),
 }

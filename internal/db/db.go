@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -168,6 +169,13 @@ func (s *Store) initSchema() error {
 		value REAL NOT NULL,
 		updated_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS settings_history (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		effective_from INTEGER NOT NULL,
+		settings_json TEXT NOT NULL,
+		text_settings_json TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_settings_history_ts ON settings_history (effective_from);
 	CREATE TABLE IF NOT EXISTS containers (
 		id TEXT PRIMARY KEY,
 		short_id TEXT NOT NULL,
@@ -369,6 +377,12 @@ func (s *Store) initSchema() error {
 		_, _ = s.DB.Exec("INSERT OR IGNORE INTO settings_text (key, value, updated_at) VALUES (?, ?, ?)", k, v, now)
 	}
 
+	// Ensure at least one initial settings snapshot exists in settings_history
+	var histCnt int
+	if err := s.DB.QueryRow("SELECT COUNT(*) FROM settings_history").Scan(&histCnt); err == nil && histCnt == 0 {
+		s.RecordSettingsSnapshot(now)
+	}
+
 	_ = s.ConsolidateDuplicateNames()
 	_ = s.BackfillHourlyRollupsIfEmpty()
 	return nil
@@ -460,7 +474,33 @@ func (s *Store) UpdateSettings(updates map[string]float64) map[string]float64 {
 		}
 		_ = tx.Commit()
 	}
+	s.RecordSettingsSnapshot(now)
 	return s.GetSettings()
+}
+
+func (s *Store) RecordSettingsSnapshot(ts int64) {
+	numJSON, _ := json.Marshal(s.GetSettings())
+	txtJSON, _ := json.Marshal(s.GetTextSettings())
+	_, _ = s.DB.Exec(
+		"INSERT INTO settings_history (effective_from, settings_json, text_settings_json) VALUES (?, ?, ?)",
+		ts, string(numJSON), string(txtJSON),
+	)
+}
+
+func (s *Store) GetSettingsAt(ts int64) (map[string]float64, map[string]string, bool) {
+	var numStr, txtStr string
+	err := s.DB.QueryRow(
+		"SELECT settings_json, text_settings_json FROM settings_history WHERE effective_from <= ? ORDER BY effective_from DESC, id DESC LIMIT 1",
+		ts,
+	).Scan(&numStr, &txtStr)
+	if err != nil {
+		return s.GetSettings(), s.GetTextSettings(), false
+	}
+	numMap := s.GetSettings()
+	txtMap := s.GetTextSettings()
+	_ = json.Unmarshal([]byte(numStr), &numMap)
+	_ = json.Unmarshal([]byte(txtStr), &txtMap)
+	return numMap, txtMap, true
 }
 
 func (s *Store) ResetSettings() map[string]float64 {
@@ -501,6 +541,7 @@ func (s *Store) UpdateTextSettings(updates map[string]string) map[string]string 
 		}
 		_ = tx.Commit()
 	}
+	s.RecordSettingsSnapshot(now)
 	return s.GetTextSettings()
 }
 

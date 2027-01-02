@@ -1,9 +1,15 @@
 let cachedContainers = [];
-let sortKey = null;
-let sortDir = "asc";
+let sortKey = "estimated_monthly_cost";
+let sortDir = "desc";
 let lastTableHtml = "";
 
-const NUMERIC_SORT_KEYS = new Set(["cpu_percent", "memory_gb", "estimated_monthly_cost"]);
+const NUMERIC_SORT_KEYS = new Set([
+    "cpu_percent",
+    "memory_gb",
+    "actual_usage_cost",
+    "infrastructure_allocation",
+    "estimated_monthly_cost"
+]);
 
 function sortContainers(list) {
     if (!sortKey) return list;
@@ -12,7 +18,6 @@ function sortContainers(list) {
         const va = a[sortKey];
         const vb = b[sortKey];
 
-        // Keep null/missing values (e.g. stopped containers' CPU/RAM) at the bottom
         const aNull = va === null || va === undefined;
         const bNull = vb === null || vb === undefined;
         if (aNull && bNull) return a.name.localeCompare(b.name);
@@ -49,7 +54,7 @@ function updateSortHeaders() {
 function renderContainersTable() {
     const tbody = document.getElementById("containers-tbody");
     if (!cachedContainers || cachedContainers.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" class="muted">No Docker containers discovered yet. Waiting for first poll...</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="muted">No Docker containers discovered yet. Waiting for first poll...</td></tr>`;
         return;
     }
 
@@ -66,7 +71,9 @@ function renderContainersTable() {
                 <td>${statusBadge(c.status)}</td>
                 <td>${cpu}</td>
                 <td>${ram}</td>
-                <td><strong>${formatINR(c.estimated_monthly_cost)}</strong></td>
+                <td>${formatINR(c.actual_usage_cost || 0)}</td>
+                <td>${formatINR(c.infrastructure_allocation || 0)}</td>
+                <td><strong>${formatINR(c.estimated_monthly_cost || 0)}</strong></td>
             </tr>
         `;
     }).join("");
@@ -87,16 +94,17 @@ async function loadDashboard(force = false) {
 
         document.getElementById("stat-total").textContent = data.total_containers ?? 0;
         document.getElementById("stat-running").textContent = data.running_containers ?? 0;
-        document.getElementById("stat-mtd").textContent = formatINR(data.total_server_expense_mtd);
-        const mtdSub = document.querySelector("#stat-mtd + .card-sub");
-        if (mtdSub && data.unallocated_expense_mtd !== undefined) {
-            mtdSub.textContent = `Unallocated: ${formatINR(data.unallocated_expense_mtd)}`;
-        }
-        document.getElementById("stat-est-monthly").textContent = formatINR(data.estimated_monthly_expense);
-        const estSub = document.querySelector("#stat-est-monthly + .card-sub");
-        if (estSub && data.estimated_unallocated !== undefined) {
-            estSub.textContent = `Unallocated: ${formatINR(data.estimated_unallocated)}${data.provisional ? " (provisional)" : ""}`;
-        }
+
+        document.getElementById("stat-est-actual").textContent = formatINR(data.estimated_actual_usage || 0);
+        document.getElementById("stat-mtd-actual").textContent = `MTD: ${formatINR(data.total_actual_usage_mtd || 0)}`;
+
+        document.getElementById("stat-est-infra").textContent = formatINR(data.estimated_infrastructure || 0);
+        document.getElementById("stat-infra-sub").textContent =
+            `Alloc: ${formatINR(data.estimated_allocated || 0)} · Unalloc: ${formatINR(data.estimated_unallocated || 0)}`;
+
+        document.getElementById("stat-est-monthly").textContent = formatINR(data.estimated_monthly_expense || 0);
+        document.getElementById("stat-mtd").textContent =
+            `MTD: ${formatINR(data.total_server_expense_mtd || 0)}${data.provisional ? " (provisional)" : ""}`;
 
         if (data.most_expensive) {
             document.getElementById("stat-most-cost").textContent = formatINR(data.most_expensive.estimated_monthly_cost);
@@ -136,6 +144,7 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     });
 
+    updateSortHeaders();
     loadDashboard(true);
     setInterval(() => loadDashboard(false), 30000);
     document.addEventListener("visibilitychange", () => {
